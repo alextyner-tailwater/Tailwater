@@ -1,119 +1,121 @@
-Quick start
-===========
+Your first calculation
+======================
 
-End-to-end: get a tight-binding Hamiltonian from the API, project it
-into a near-Fermi subspace, and run a surface Green's function on
-the result.
+This tutorial takes silicon from a structure file to a band structure, a density of states and effective masses.
+It uses one credit and takes a few minutes. You need Tailwater installed (:doc:`installation`) and your
+credentials saved (:doc:`account`).
 
-.. note::
+1. Load a structure
+-------------------
 
-   This guide assumes you have ``tailwater`` installed
-   (``pip install tailwater``) and a username/password issued by the
-   Tailwater team. The client talks to the hosted API at
-   ``https://api.tailwater.io`` automatically — no configuration needed.
+Tailwater reads any format that pymatgen or ASE can read: CIF, POSCAR, XYZ and more. Save this two-atom primitive
+cell of silicon as ``Si.cif``, or use your own file:
 
-1. Get the artifacts from the API
----------------------------------
+.. code-block:: text
 
-``project=True`` returns the artifacts you need for fine-tuning and
-analysis in one credit-billed call:
+   data_Si
+   _cell_length_a 3.8403
+   _cell_length_b 3.8403
+   _cell_length_c 3.8403
+   _cell_angle_alpha 60
+   _cell_angle_beta 60
+   _cell_angle_gamma 60
+   _symmetry_space_group_name_H-M 'P 1'
+   loop_
+   _atom_site_label
+   _atom_site_type_symbol
+   _atom_site_fract_x
+   _atom_site_fract_y
+   _atom_site_fract_z
+   Si1 Si 0.00 0.00 0.00
+   Si2 Si 0.25 0.25 0.25
 
-.. code-block:: python
+.. tip::
 
-    from pymatgen.core import Structure
-    from tailwater import tw_api_call
+   Tailwater computes the cell exactly as you give it. A CIF written in the conventional cubic setting holds eight
+   silicon atoms instead of two, which costs more to compute and folds the bands. Use the primitive cell unless you
+   need the larger one.
 
-    structure = Structure.from_file("MyMaterial.cif")
-    paths = tw_api_call(
-        structure   = structure,
-        user        = "acme-research",
-        password    = "...",
-        output_path = "./outputs",
-        filename    = "my_material",
-        project     = True,
-    )
-    # paths = {"embeddings": "...", "npz": "...", "win": "..."}
-    #   The Hamiltonian comes back as a sparse SparseHR (wannier90_hr.npz).
-    #   For small systems (< 30 atoms) it is also auto-converted to a dense
-    #   HDF5, added under paths["hdf5"] — see :doc:`exporting_models`.
-
-The returned dict always contains a ``"win"`` key — the parsed
-``wannier90.win`` file the server actually ran inference on, useful
-for tracing graph-construction differences across API and offline
-runs.
-
-2. (Optional) Fine-tune the heads to fit a near-Fermi window
-------------------------------------------------------------
-
-Fit the output heads to the predicted Hamiltonian's eigenvalues inside a
-narrow energy window (a compact, downfolded model), using the bundle's
-``embeddings.pt`` + sparse ``wannier90_hr.npz``:
+Then create a :class:`~tailwater.Material`. It holds the structure, its Hamiltonians and every analysis you run on
+it:
 
 .. code-block:: python
 
-    from tailwater import subspace_projection
+   import tailwater as tw
 
-    subspace_projection(
-        start_lr     = 1e-4,
-        end_lr       = 1e-5,
-        num_epochs   = 20,
-        energy_range = (-2.0, 2.0),       # eV, relative to E_F
-        decay_sigma  = 0.5,
-        device       = "cpu",
-        save_path    = "./projection_out",
-        embed_path   = paths["embeddings"],
-        hr_npz_path  = paths["npz"],      # fit the heads to the sparse Hamiltonian
-    )
+   client = tw.Client()
+   si = tw.Material.from_file("Si.cif", client=client, workdir="runs/Si")
 
-After training, ``./projection_out/`` contains a fine-tuned heads
-checkpoint, a projected (subspace-restricted) HDF5 model, and a
-``.basis.json`` describing the orbital basis of the projection.
+``workdir`` is where results are written. It is optional.
 
-3. Analyze the model
+2. Get the Hamiltonian
+----------------------
+
+.. code-block:: python
+
+   si.compute()
+   print(si.hr)
+
+``compute()`` sends the structure to the Tailwater service and stores the Hamiltonian it returns. This is the only
+step that uses a credit. If you run the script again, the Hamiltonian comes from the local cache.
+
+3. Band structure
+-----------------
+
+.. code-block:: python
+
+   bands = si.bands(project="element")
+   print(bands.gap())
+   bands.plot()
+
+The k-path is chosen automatically from the crystal's symmetry. ``project="element"`` colours the bands by the
+character of each element ("fat bands"); ``"shell"`` splits them into s, p and d instead. ``gap()`` reports the band
+gap and where the band edges are.
+
+The energy zero is the top of the valence band, because silicon is a semiconductor. For a metal it is the Fermi
+level.
+
+4. Density of states
 --------------------
 
-For semiconductors and insulators, anchor the energy zero to the
-valence band maximum so every calculator below shares a physically
-natural reference — see :doc:`fermi_alignment` for the full guide.
+.. code-block:: python
+
+   dos = si.dos(mesh=16, project="shell")
+   dos.plot(emin=-6, emax=6)
+   print(dos.electrons_below(0.0))
+
+``mesh=16`` samples the Brillouin zone on a 16 × 16 × 16 grid with the tetrahedron method. ``electrons_below(0.0)``
+counts the states below the energy zero: for silicon that is the 8 valence electrons of the two atoms.
+
+5. Effective masses
+-------------------
 
 .. code-block:: python
 
-    import numpy as np
-    from tailwater import (
-        as_tbmodels, align_to_vbm,
-        SurfaceGreensFunction, BulkDOS, bulk_band_structure,
-    )
+   print(si.effective_masses().summary())
 
-    model = as_tbmodels(paths["npz"])  # dense tbmodels.Model from the sparse .npz
-    model = align_to_vbm(model)        # (optional, for non-metals) VBM -> 0
+This finds the valence-band maximum and the conduction-band minimum and reports the effective masses along the
+principal directions.
 
-    # Bulk DOS (KPM, k-mesh averaged)
-    dos = BulkDOS(model, k_mesh=(8, 8, 8), energies=(-4, 4)).run()
-    dos.figure.savefig("bulk_dos.png")
+6. Save a figure
+----------------
 
-    # Surface Green's function (Lopez-Sancho).
-    # n_jobs=-1 parallelizes across every CPU core — see :doc:`performance`.
-    sgf = SurfaceGreensFunction(
-        model, surface=np.eye(3),
-        energies=np.linspace(-1, 1, 201),
-        k_path=[[0, 0.5, 0], [0, 0, 0], [0.333, 0.333, 0]],
-        k_labels=["M", r"$\Gamma$", "K"],
-        n_jobs=-1,
-    ).run()
-    sgf.figure_top.savefig("surface_top.png")
+Every result has a ``plot()`` method that draws on a Matplotlib axis, so you can combine them:
 
-    # Bulk band structure (auto k-path via seekpath, if installed)
-    fig = bulk_band_structure(model, auto=True, structure=structure,
-                              spacing=0.02, e_range=(-3, 3))
-    fig.savefig("bands.png")
+.. code-block:: python
 
-    # 2D Fermi-arc / constant-energy surface map at E = 0
-    # See :doc:`fermi_arcs` for the full guide.
-    from tailwater import FermiArcMap
-    arc = FermiArcMap(
-        model, surface=np.eye(3),
-        energy=0.0, Nx=40, Ny=40,
-        thickness=6, NN=5, eps=0.005,
-        n_jobs=-1,
-    ).run()
-    arc.figure_top_interpolated.savefig("fermi_arc_top.png")
+   import matplotlib.pyplot as plt
+
+   fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
+   bands.plot(ax=ax1)
+   dos.plot(ax=ax2, emin=-6, emax=6)
+   fig.savefig("runs/Si/bands_dos.png", dpi=150)
+
+Results also have ``save()`` and ``to_csv()``. Saved results open in the Tailwater desktop app's Results panel.
+
+Where next
+----------
+
+- :doc:`concepts` explains the Hamiltonian, its orbital basis and the energy zero.
+- :doc:`guide_hamiltonians` covers models, caching and computing many structures.
+- :doc:`guide_electronic_structure` goes further with bands, DOS, Fermi surfaces and bonding.

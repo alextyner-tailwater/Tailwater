@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 # ---------------------------------------------------------------------
 # Project metadata
 # ---------------------------------------------------------------------
-project   = "tailwater"
+project   = "Tailwater"
 author    = "Tailwater"
 copyright = f"{datetime.now().year}, {author}"
 
@@ -36,7 +36,7 @@ copyright = f"{datetime.now().year}, {author}"
 try:
     from tailwater import __version__ as release
 except Exception:
-    release = "0.4.0"
+    release = "0.14.0"
 version = ".".join(release.split(".")[:2])
 
 
@@ -107,17 +107,19 @@ intersphinx_mapping = {
 # HTML output
 # ---------------------------------------------------------------------
 html_theme        = "sphinx_rtd_theme"
-html_title        = f"tailwater {release}"
-html_short_title  = "tailwater"
+html_title        = f"Tailwater {release} documentation"
+html_short_title  = "Tailwater"
 html_show_sphinx  = False
 templates_path    = ["_templates"]
-exclude_patterns  = ["_build", "Thumbs.db", ".DS_Store"]
+exclude_patterns  = ["_build", "Thumbs.db", ".DS_Store", "fermi_alignment.rst", "fermi_arcs.rst"]
 
 # Theme options — collapse-by-default sidebar with the four top-level
 # sections always visible.
+html_static_path  = ["_static"]
+html_css_files    = ["tailwater.css"]
 html_theme_options = {
-    "navigation_depth":      3,
-    "collapse_navigation":   False,
+    "navigation_depth":      2,
+    "collapse_navigation":   True,
     "sticky_navigation":     True,
     "titles_only":           False,
 }
@@ -130,6 +132,7 @@ napoleon_google_docstring = True
 napoleon_numpy_docstring  = True
 napoleon_use_param        = True
 napoleon_use_rtype        = True
+napoleon_use_ivar         = True       # list class attributes inside the class (no duplicate entries)
 
 
 # ---------------------------------------------------------------------
@@ -152,3 +155,9 @@ myst_enable_extensions = [
     "colon_fence",          # ::: directive blocks
     "linkify",              # turn bare URLs into hyperlinks
 ]
+
+autodoc_typehints_format = "short"
+autosectionlabel_prefix_document = True
+
+# MathJax for the equations, pinned so the rendering does not change underneath the site
+mathjax_path = "https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-mml-chtml.js"

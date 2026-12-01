@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name            = "tailwater"
-version         = "0.9.3"
+version         = "0.14.0"
 description     = "Client + post-processing toolkit for the Tailwater Wannier-Hamiltonian inference API"
 readme          = "README.md"
 requires-python = ">=3.9"
@@ -45,6 +45,7 @@ dependencies = [
     "matplotlib>=3.5",
     "h5py>=3.7",
     "pymatgen>=2023.0",
+    "ase>=3.22",          # neighbour lists and structures for lineup / long_range
     "tbmodels>=1.4",
     "torch>=2.0",
     "torch-geometric>=2.0",
@@ -69,6 +70,14 @@ scatter = ["torch-scatter>=2.0"]
 # `bulk_band_structure` / `BandStructure.auto`. Install with:
 #     pip install "tailwater[seekpath]"
 seekpath = ["seekpath>=2.0"]
+
+# 0.14: optional engines behind the GUI-equivalent modules (imported lazily; each raises an ImportError naming
+# its extra when missing). torch / e3nn stay core dependencies in 0.14 for backwards compatibility.
+wb       = ["wannierberri>=0.15"]                 # tailwater.transport, tailwater.dielectric.eps_inf
+phonons  = ["phonopy>=2.20", "spglib>=2.0"]       # tailwater.phonons, .eph, .dielectric (Born charges)
+negf     = ["kwant>=1.4"]                         # tailwater.negf (kwant engine, current maps); conda-forge is easier
+mace     = ["mace-torch>=0.3.12"]                 # tailwater.mlip helpers (any ASE calculator works without it)
+all      = ["wannierberri>=0.15", "phonopy>=2.20", "spglib>=2.0", "seekpath>=2.0", "psutil>=5"]   # kwant: conda
 
 # Development tooling.
 dev = [
@@ -106,3 +115,7 @@ target-version = "py39"
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]
 ignore = ["E501"]   # line-too-long; many of our docstrings exceed 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning", "ignore::UserWarning"]

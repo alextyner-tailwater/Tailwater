@@ -78,6 +78,7 @@ clean Python exception so calling code can react.
 import json
 import os
 import types
+import warnings
 from typing import Optional, Union
 
 import numpy as np
@@ -109,6 +110,33 @@ _ENDPOINT_INPUT_PT        = "/upload_structure_and_download_input/"
 _ENDPOINT_GRAPH_OUTPUT_PT = "/upload_structure_and_download_graph_output/"
 _ENDPOINT_PROJECT_ZIP     = "/upload_structure_and_download_project/"
 _ENDPOINT_SYMMETRIZED_ZIP = "/upload_structure_and_download_symmetrized/"
+
+
+def _server_supports_head(api_url: str, endpoint: str):
+    """Best-effort capability check: does `endpoint` accept a `head` upload?
+
+    Reads the server's OpenAPI schema and looks for a ``head`` property in the
+    endpoint's multipart request body (resolving the FastAPI ``$ref``). Returns
+    True / False when determinable, or None if the schema can't be fetched or
+    parsed (caller then proceeds without blocking). Used to fail loudly rather
+    than let an old/rolled-back server silently drop an uploaded head.
+    """
+    try:
+        r = requests.get(api_url.rstrip("/") + "/openapi.json", timeout=15)
+        if not r.ok:
+            return None
+        spec = r.json()
+        schema = (spec.get("paths", {}).get(endpoint, {}).get("post", {})
+                  .get("requestBody", {}).get("content", {})
+                  .get("multipart/form-data", {}).get("schema", {}))
+        ref = schema.get("$ref")
+        if ref:
+            name = ref.split("/")[-1]
+            schema = spec.get("components", {}).get("schemas", {}).get(name, {})
+        return "head" in schema.get("properties", {})
+    except Exception:  # noqa: BLE001 — capability probe must never hard-fail
+        return None
+
 
 # Small systems (fewer than this many atoms) that came back as a sparse .npz are
 # auto-converted to dense tbmodels HDF5 client-side, so existing HDF5-based
@@ -154,6 +182,8 @@ def tw_api_call(
     dev: bool = False,
     model: Optional[str] = None,
     output_format: str = "auto",
+    head_checkpoint: Optional[str] = None,
+    extra_params: Optional[dict] = None,
 ):
     """Submit a pymatgen Structure to the API and save the response.
 
@@ -239,8 +269,7 @@ def tw_api_call(
         the full pipeline ONCE and returns a single zip containing
         wannier90_hr.hdf5 + embeddings.pt + graph_output.pt. The zip is
         extracted into `output_path` and the function returns a dict
-        instead of a single path:
-            {"hdf5": "...", "embeddings": "...", "graph_output": "..."}
+        instead of a single path, with the keys ``"hdf5"``, ``"embeddings"`` and ``"graph_output"``.
         Costs one credit per call regardless of how many artifacts.
         Wins over the other `return_*` flags if multiple are True.
     symmetrize : bool, default False
@@ -251,10 +280,9 @@ def tw_api_call(
         generic-k splittings (Rashba / Weyl-style) must not be averaged
         out. Either way you get a single ``wannier90_hr.hdf5`` under the
         same key, so callers can ignore the symmetry detail and just
-        load ``r["hdf5"]``. With ``symmetrize=True`` the bundle is:
-            {"hdf5":            "...",  # the (possibly Kramers-fixed) model
-             "win":             "...",  # canonical .win
-             "symmetrize_note": "..."}  # symmetry findings + diagnostics
+        load ``r["hdf5"]``. With ``symmetrize=True`` the result holds ``"hdf5"`` (the possibly
+        Kramers-fixed model), ``"win"`` (the canonical .win) and ``"symmetrize_note"`` (symmetry findings and
+        diagnostics).
         Set ``symmetrize=False`` to get the raw prediction (no fix, no
         symmetry check). Loses to ``project`` and the ``return_*`` flags
         if any of those is also True. For exact Kramers at arbitrary k
@@ -282,45 +310,35 @@ def tw_api_call(
         on/over the unit-cell boundary (e.g. fractional coords numerically
         ~1.0). Default False reproduces the current production behavior, and
         the flag is harmlessly ignored by servers that predate the patch.
-    model : str, optional (default None)
-        Model checkpoint version. When None (the default) the SDK does
-        NOT forward ?model= to the server, so the server's own default
-        applies — i.e. whichever checkpoint the operator most recently
-        promoted to default with DEFAULT_MODEL in RunAPI.py. Pass a
-        specific version string to force a particular checkpoint:
-          * "V0.0" → evMace_Epoch_51.pth (the original GWANN release).
-          * "V0.1" → Mace_FT2_Gaps_Epoch_7.pth (FT2-Gaps fine-tune;
-                      the current production default since 2026-06-15).
-        Unknown versions return 400 with the list of valid choices.
-        Older deployments without the registry silently ignore the flag
-        (FastAPI tolerates unknown query params), so forwarding is
-        backward-safe.
+    model : str, optional (default None = ``tailwater.DEFAULT_MODEL``, the current model)
+        Hamiltonian model; see ``tailwater.list_models()``. None means this package's default
+        (``tailwater.DEFAULT_MODEL``), and the name is always sent as ``?model=``.
+        That matters: a call WITHOUT ``?model=`` gets the server's own default, which stays
+        V4.0 so that older packages see no change. ``"Tailwater"`` (identifier ``"SANJUAN"``) is the current
+        model (default), with the built-in long-range correction; ``"V4.0"`` is the previous model (what older
+        packages get), and heads fine-tuned on it stay valid only on that model. Display names and aliases are resolved through ``tailwater.get_model``; unknown names are
+        sent as given, and the server answers 400 with the list of valid choices.
+    extra_params : dict, optional
+        Extra query parameters forwarded to the server unchanged (``None`` values dropped), e.g.
+        ``{"hop_threshold": -1.0}`` for the uncut Hamiltonian once the server supports it. Servers ignore
+        parameters they do not know. :class:`tailwater.Client` uses this.
     output_format : str, default "auto"
         How the full-inference / ``project`` Hamiltonian is transported and
         delivered. Sent to the server as ``?format=`` for the H(R)-returning
         endpoints; a server that predates the sparse backend ignores it and
         returns dense HDF5, so every mode degrades cleanly.
-          * "auto"   (default) — request the sparse ``wannier90_hr.npz`` (O(N)
-                     egress). SMALL systems (< 30 atoms) are then converted to
-                     ``wannier90_hr.hdf5`` client-side and returned under the
-                     ``"hdf5"`` key exactly as before (the ``.npz`` is KEPT too,
-                     under ``"npz"``). LARGE systems are left sparse — returned
-                     under ``"npz"`` — with a printed note on how to convert or
-                     analyse them (pybinding / Kwant / ``_hr.dat`` / HDF5).
-          * "sparse" — always keep the raw ``.npz`` (no client-side HDF5
-                     conversion), whatever the system size. Returned under
-                     ``"npz"``.
-          * "hdf5"   — always deliver dense tbmodels HDF5 (server-side for
-                     small systems; client-side conversion of any ``.npz`` as a
-                     fallback). May fail / OOM for very large systems — that is
-                     what sparsity is for.
+        ``"auto"`` (default) requests the sparse ``wannier90_hr.npz``; small systems (< 30 atoms) are also
+        converted to ``wannier90_hr.hdf5`` client-side (both are returned), large systems stay sparse.
+        ``"sparse"`` always keeps only the ``.npz``. ``"hdf5"`` always delivers a dense tbmodels HDF5, which may
+        run out of memory for very large systems.
         Only affects the default full-inference and ``project`` modes; the
         ``return_*`` / ``symmetrize`` modes ignore it.
 
     Returns
     -------
     dict
-        Always a dict. Keys depend on the mode:
+        Always a dict. Keys depend on the mode::
+
           default (small, auto) -> {"hdf5": "...", "npz": "...", "win": "..."}
           default (large/sparse)-> {"npz":  "...", "win": "..."}
           return_input -> {"input":        "...", "win": "..."}
@@ -330,6 +348,7 @@ def tw_api_call(
                           (small systems also get a converted "hdf5")
           symmetrize=True
             (default)  -> {"hdf5": "...", "win": "...", "symmetrize_note": "..."}
+
         With the sparse backend the raw Hamiltonian is always available under
         ``"npz"`` (a :class:`tailwater.SparseHR`); ``"hdf5"`` is additionally
         present whenever a dense conversion was made (small systems, or
@@ -345,9 +364,8 @@ def tw_api_call(
     PermissionError
         On HTTP 401 — bad username/password.
     RuntimeError
-        On HTTP 402 — out of credits.
-        On any other non-2xx response — surfaces the server's detail
-        message for debugging.
+        On HTTP 402 (out of credits), or any other non-2xx response, with the
+        server's detail message.
     """
     output_format = (output_format or "auto").lower()
     if output_format not in ("auto", "sparse", "hdf5"):
@@ -417,9 +435,55 @@ def tw_api_call(
     # to the pre-flag client, and harmlessly ignored by servers without the
     # dev-flag patch deployed.
     files  = {"file": ("structure.json", payload_bytes, "application/json")}
+    _head_projections = None    # reduced orbital mask stamped into the head, if any
+    if head_checkpoint is not None:
+        # Apply a fine-tuned HeadsOnly head server-side: the backbone runs
+        # (chunked for large systems) and YOUR head is swapped in, so the
+        # per-edge embeddings never leave the server — the way to get a
+        # fine-tuned H(R) for a system too large to egress embeddings for.
+        # Only the sparse H(R) endpoint honors it.
+        if endpoint != _ENDPOINT_FULL_HDF5:
+            raise ValueError(
+                "head_checkpoint is only supported by the sparse Hamiltonian "
+                "endpoint — call tw_api_call WITHOUT project/return_embeddings/"
+                "return_input/return_graph_output (i.e. the default H(R) mode).")
+        if output_format == "hdf5":
+            raise ValueError(
+                "head_checkpoint requires the sparse output — use "
+                "output_format='sparse' (or 'auto'), not 'hdf5'.")
+        if not os.path.isfile(head_checkpoint):
+            raise FileNotFoundError(f"head_checkpoint not found: {head_checkpoint!r}")
+        # Fail LOUDLY against a server that doesn't support head application —
+        # otherwise the extra `head` form field is silently dropped and the
+        # DEPLOYED head's H(R) comes back (wrong answer, no error). Guards the
+        # new-client / old-server (or post-rollback) case; best-effort — if the
+        # capability can't be determined, proceed and let the server decide.
+        if _server_supports_head(api_url, endpoint) is False:
+            raise RuntimeError(
+                f"The API at {api_url} does not support head_checkpoint "
+                f"(custom-head application). Its `head` upload field is absent, "
+                f"so your head would be silently ignored. Upgrade the server, "
+                f"or drop head_checkpoint to use the deployed model's head.")
+        with open(head_checkpoint, "rb") as _fh:
+            files["head"] = ("head.pth", _fh.read(), "application/octet-stream")
+        # If the head carries a reduced orbital projection (from fine-tuning on
+        # restricted Wannier data, e.g. W:d / Se:p), remember it: the server runs
+        # the backbone with the FULL projection the head was trained on, and we
+        # restrict the returned H(R) to the reduced orbital set below — matching
+        # the fine-tuning result exactly (see tailwater.orbitals).
+        from .orbitals import get_head_projections
+        _head_projections = get_head_projections(head_checkpoint)
     params = {}
     if dev:
         params["dev"] = "true"
+    if model is None:
+        # This package's default (the current Tailwater model). Never leave it to the server: requests without
+        # ?model= keep the server default V4.0 for older packages.
+        from .models import DEFAULT_MODEL as _PKG_DEFAULT_MODEL
+        model = _PKG_DEFAULT_MODEL
+    else:
+        from .models import model_name as _model_name   # "Tailwater" / aliases -> the API identifier
+        model = _model_name(model)
     if model is not None:
         # Always forward `model` when set — even when the caller asked for
         # V0.0 — because the server's default can change (e.g. when the
@@ -429,6 +493,11 @@ def tw_api_call(
         # params (FastAPI ignores them by default), so forwarding is
         # backward-safe.
         params["model"] = model
+    if endpoint in (_ENDPOINT_EMBEDDINGS_PT, _ENDPOINT_PROJECT_ZIP):
+        # Declares that this client applies heads to both bond orientations.
+        # Without it the server refuses embeddings of models trained that way;
+        # servers that predate the check ignore the param.
+        params["embed_schema"] = 2
     if endpoint in (_ENDPOINT_FULL_HDF5, _ENDPOINT_PROJECT_ZIP):
         # H(R)-returning endpoints honor ?format=. `auto`/`sparse` request the
         # sparse .npz (O(N) egress; auto then converts small systems to HDF5
@@ -436,6 +505,10 @@ def tw_api_call(
         # predates the sparse backend ignores the param and returns HDF5, so
         # `auto` degrades cleanly to the classic behavior — no client break.
         params["format"] = "hdf5" if output_format == "hdf5" else "sparse"
+    if extra_params:
+        # forwarded verbatim as query parameters (e.g. hop_threshold, return_long_range); FastAPI ignores unknown
+        # query parameters, so servers that predate an option simply skip it
+        params.update({k: v for k, v in extra_params.items() if v is not None})
     params = params or None
     response = requests.post(
         api_url.rstrip("/") + endpoint,
@@ -528,6 +601,22 @@ def tw_api_call(
     if "npz" in extracted_paths:
         from .sparse import SparseHR
         npz_path = extracted_paths["npz"]
+
+        # ---- Automatic orbital restriction from a fine-tuned head ----
+        # The server always returns the FULL per-element projection. If the head
+        # was fine-tuned on a reduced Wannier basis and carries `active_projections`
+        # (e.g. {"W":["d"], "Se":["p"]}), select that sub-block now so the returned
+        # H(R) has the SAME orbitals you saw during fine-tuning. Bit-identical to
+        # the reduced assembly (verified 0.0 meV); see tailwater.orbitals.
+        if _head_projections:
+            from .orbitals import restrict_orbitals
+            syms = [str(s.symbol) for s in structure.species]
+            full = SparseHR.load(npz_path)
+            reduced = restrict_orbitals(full, syms, _head_projections)
+            reduced.save(npz_path)                       # overwrite in place
+            print(f"[tw_api_call] applied head orbital mask {_head_projections}: "
+                  f"num_wann {full.num_wann} -> {reduced.num_wann}")
+
         n_atoms = len(structure)
         is_small = n_atoms < _SMALL_SYSTEM_MAX_ATOMS
         want_hdf5 = output_format == "hdf5" or (output_format == "auto" and is_small)
@@ -825,9 +914,37 @@ def _to_pythtb_method(self, lattice_vectors=None, hop_threshold: float = 1e-12):
         LM = np.eye(3)
 
     # PythTB uses fractional orbital positions, matching tbmodels.
-    pos_frac = np.asarray(self.pos)
+    pos_frac = np.asarray(self.pos, dtype=float)
     num_orb  = int(pos_frac.shape[0])
     dim      = int(getattr(self, "dim", 3))
+
+    # PythTB rejects a left-handed cell ("Lattice vectors need to form
+    # right handed system"). If the resolved lattice has det < 0, invert
+    # ALL THREE lattice vectors (a global inversion of the fractional
+    # basis): this flips the determinant sign, and because these Wannier
+    # Hamiltonians are time-reversal symmetric (E(k)=E(-k)), the band
+    # structure is unchanged along any k-path. Orbital positions and every
+    # hopping's R are inverted to match, so the new model's H'(k) = H(-k)
+    # exactly — eigenvalues are preserved.
+    R_sign = 1
+    if dim == 3:
+        det_lat = float(np.linalg.det(LM))
+        if abs(det_lat) < 1e-10:
+            raise ValueError(
+                f"to_pythtb(): the lattice has (near-)zero volume "
+                f"(det={det_lat:.3e}); pass a valid `lattice_vectors=`.")
+        if det_lat < 0:
+            warnings.warn(
+                f"to_pythtb(): the model's lattice is left-handed "
+                f"(det={det_lat:.3e}); PythTB requires a right-handed cell, "
+                f"so all three lattice vectors (with orbital positions and "
+                f"hop R-vectors) were inverted. Band energies are unchanged "
+                f"(time-reversal symmetry gives E(k)=E(-k)); for a k-path on "
+                f"a non-time-reversal-symmetric model, fractional k is "
+                f"correspondingly negated.")
+            LM = -LM
+            pos_frac = -pos_frac
+            R_sign = -1
 
     # Build an empty pythtb model. dim_k = dim_r = self.dim (assume
     # fully periodic; users can cut_piece() for slabs afterwards).
@@ -869,7 +986,7 @@ def _to_pythtb_method(self, lattice_vectors=None, hop_threshold: float = 1e-12):
         if tuple(int(x) for x in R) == (0,) * dim:
             continue
         hop_arr = np.asarray(hop_mat.toarray() if hasattr(hop_mat, "toarray") else hop_mat)
-        R_list  = [int(x) for x in R]
+        R_list  = [R_sign * int(x) for x in R]   # R_sign=-1 iff cell was inverted
         rs, cs  = np.nonzero(np.abs(hop_arr) > hop_threshold)
         for i, j in zip(rs, cs):
             try:

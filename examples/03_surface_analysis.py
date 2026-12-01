@@ -1,7 +1,11 @@
-"""Bulk DOS, surface Greens-function, and Fermi-arc analyses on the HDF5 hr-model.
+"""Bulk DOS, surface Greens-function, and Fermi-arc analyses.
 
-All four post-processing classes accept either an HDF5 path or an
-in-memory tbmodels.Model (via `tb_model.load`). Each call returns a
+`BulkDOS` reads the sparse `wannier90_hr.npz` the API returns — the dense HDF5
+exists only for small systems, so nothing should depend on it. So do
+`SurfaceGreensFunction` and `FermiArcMap`: they build their Lopez-Sancho layer
+blocks straight from the bulk H(R) and never construct a slab at all. Only
+`SurfaceSpectralDensity` still needs a dense model (`as_tbmodels` converts),
+because its KPM recursion wants the whole slab Hamiltonian. Each call returns a
 typed Result with NumPy arrays AND matplotlib Figures.
 """
 
@@ -12,20 +16,28 @@ from tailwater import (
     FermiArcMap,
     SurfaceGreensFunction,
     SurfaceSpectralDensity,
-    tb_model,
+    as_tbmodels,
 )
+
+HR_NPZ = "outputs/wannier90_hr.npz"
 
 
 def main():
-    model = tb_model.load("outputs/wannier90_hr.hdf5")
-
-    # 1) Bulk DOS — k-mesh averaged KPM
+    # 1) Bulk DOS, in states/eV per cell — straight from the sparse model.
+    #    method="auto" diagonalises exactly below ~4000 orbitals and switches to
+    #    KPM above. The exact path integrates over the mesh tetrahedra, so there
+    #    is no broadening to choose and a gap comes out empty; pass resolution=
+    #    or sigma= if you would rather have a Gaussian-smeared curve at a stated
+    #    width. run() prints the sum rule against num_wann.
     dos_result = BulkDOS(
-        model, k_mesh=(8, 8, 8), energies=(-4.0, 4.0),
-        NC=2048, NV=4, device="cpu",
+        HR_NPZ, k_mesh=(8, 8, 8), energies=(-4.0, 4.0),
     ).run()
     dos_result.figure.savefig("bulk_dos.png")
     np.savez("bulk_dos.npz", **dos_result.as_dict())
+
+    # Only SurfaceSpectralDensity needs a dense tbmodels model; the two
+    # Lopez-Sancho calculators below read the sparse .npz directly.
+    model = as_tbmodels(HR_NPZ)
 
     # 2) Surface spectral density along Γ→M→K→Γ (KPM, top + bottom)
     skpm = SurfaceSpectralDensity(
@@ -42,11 +54,11 @@ def main():
     #    n_jobs=-1 parallelizes k-points across CPU cores — typical 3-10x
     #    speedup with no precision change. See docs/performance.rst.
     sgf = SurfaceGreensFunction(
-        model, surface=np.eye(3),
+        HR_NPZ, surface=np.eye(3),
         energies=np.linspace(-1.0, 1.0, 201),
         k_path=[[0, 0.5, 0], [0, 0, 0], [0.333, 0.333, 0]],
         k_labels=["M", r"$\Gamma$", "K"],
-        N_path=101, thickness=6, NN=5, eps=0.005, device="cpu",
+        N_path=101, thickness=6, NN=30, eps=0.005, device="cpu",
         n_jobs=-1,
     ).run()
     sgf.figure_top   .savefig("surface_gf_top.png")
@@ -55,8 +67,8 @@ def main():
 
     # 4) 2D Fermi-arc map at E = 0 (also parallelized over the kx-ky grid).
     arc = FermiArcMap(
-        model, surface=np.eye(3), energy=0.0,
-        Nx=40, Ny=40, thickness=6, NN=5, eps=0.005, device="cpu",
+        HR_NPZ, surface=np.eye(3), energy=0.0,
+        Nx=40, Ny=40, thickness=6, NN=30, eps=0.005, device="cpu",
         n_jobs=-1,
     ).run()
     arc.figure_top_interpolated.savefig("fermi_arc_top.png")

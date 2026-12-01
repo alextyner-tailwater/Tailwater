@@ -18,7 +18,9 @@ Two builders are provided:
   on a 50-atom material.
 
 Both return a ``tbmodels.Model`` constructed with the real lattice as
-``uc`` and the atoms' Cartesian positions as ``pos``. Hops with
+``uc`` and the orbital positions as ``pos`` — converted to the REDUCED
+coordinates tbmodels expects (the pybinding lattice built alongside keeps
+the Cartesian ones). Hops with
 magnitude below ``hop_threshold`` (default 0.01 eV) are dropped.
 
 Both require the optional ``pybinding-dev`` package (``pb.Lattice`` is
@@ -31,6 +33,7 @@ from typing import List, Tuple
 import numpy as np
 import torch
 import tbmodels
+from ._positions import wrap_reduced, shift_R
 
 # pybinding is only called inside build_hr_model / build_hr_model_fast as
 # a parallel filter that mirrors the reference notebook's semantics.
@@ -64,6 +67,23 @@ def _to_numpy(x):
     return np.asarray(x)
 
 
+NUM_ELEMENTS = 109
+SUPPORTED_BASIS_SIZES = (18, 26)
+
+
+def _norb(node_features) -> int:
+    """Per-atom spinful orbital-slot count from node_features [N, 109+norb].
+    Derived, never hardcoded: `node_features[:, 109:127]` on a 26-slot V4 graph
+    returns a VALID 18-wide slice, silently dropping the s'/p' sector."""
+    import numpy as _np
+    ncols = int(node_features.shape[1])
+    norb = ncols - NUM_ELEMENTS
+    if norb not in SUPPORTED_BASIS_SIZES:
+        raise ValueError(f"node_features has {ncols} columns -> {norb} orbital "
+                         f"flags; expected one of {SUPPORTED_BASIS_SIZES}.")
+    return norb
+
+
 def _to_cpu_tensor(x):
     """Return ``x`` as a CPU ``torch.Tensor`` (detached).
 
@@ -87,6 +107,111 @@ def _to_cpu_tensor(x):
 
     
     
+# =====================================================
+# DISTANCE-CANONICAL (V2.0 / INV) GRAPH SUPPORT
+# =====================================================
+# New-format graphs carry a per-graph ``gdata.R_table`` that ``inv_data[:, 2]``
+# indexes (the 17-shell table is legacy-only), and store every bond ONCE in a
+# geometric canonical direction. The dense HoppT[N, N, 17, ...] path below can
+# neither index nor honour that, so both builders route such graphs through a
+# canonical sparse extraction -> tbmodels (same output type; verified against
+# the served pipeline to ~1e-13 eV).
+
+def _prep_edge_pred_canonical(edge_pred, onsite_pred, gdata):
+    E = gdata.edge_index.shape[1]
+    _W = _norb(gdata.node_features)
+    edge_pred = _to_cpu_tensor(edge_pred).reshape(E, _W, _W, 2)
+    onsite_pred = _to_cpu_tensor(onsite_pred).reshape(-1, _W, _W, 2)
+    is_self = (gdata.edge_vectors.norm(dim=-1) == 0)
+    w = torch.sign(gdata.edge_vectors.norm(dim=1).abs()).view(-1, 1, 1, 1)
+    edge_pred = w * edge_pred
+    edge_pred[is_self] = onsite_pred
+    tm = getattr(gdata, "target_mask", None)
+    if tm is not None:                     # patched graphs: msg-only rows have
+        tm = tm.bool()                     # no inv_data rows — keep alignment
+        edge_pred, is_self = edge_pred[tm], is_self[tm]
+    return edge_pred, is_self
+
+
+def _orbital_positions_canonical(atoms, node_features):
+    _W = _norb(node_features)
+    active = (node_features.detach().cpu().numpy()[:, NUM_ELEMENTS:NUM_ELEMENTS + _W] == 1)
+    out = []
+    for i, (_, pos) in enumerate(atoms):
+        for k in range(_W):
+            if active[i, k]:
+                out.append([float(x) for x in pos])
+    return np.asarray(out, dtype=float)
+
+
+def _reduced_positions(pos_cart, LM):
+    """Cartesian (Angstrom) orbital positions -> tbmodels' REDUCED coordinates.
+
+    tbmodels documents ``pos`` as "positions of the orbitals, in reduced
+    coordinates", but both builders here collected ``atoms[i][1]``, which is
+    Cartesian (correct for the pybinding lattice alongside it, wrong for
+    tbmodels). Every Wannier centre was therefore wrong — up to 14.7 A on a
+    33 A cell. (tbmodels wraps ``pos`` into the cell at construction but does
+    not shift hops added later with ``add_hop``; see tailwater._positions.) H(k) and its
+    eigenvalues are unaffected (verified bit-identical), so band structures
+    never showed it; what it breaks is anything reading the centres:
+    WannierBerri Berry curvature / AHC / SHC, and ``convention=1``.
+    """
+    cart = np.asarray(pos_cart, dtype=float)
+    if cart.size == 0:
+        return cart.tolist()
+    return (cart @ np.linalg.inv(np.asarray(LM, dtype=float))).tolist()
+
+
+def _build_hr_model_canonical(edge_pred, onsite_pred, gdata, LM, atoms,
+                              hop_threshold=0.01):
+    from .sparse import SparseHR
+    edge_pred, is_self = _prep_edge_pred_canonical(edge_pred, onsite_pred, gdata)
+    nds = gdata.node_features.detach().cpu().numpy()
+    N = int(gdata.atom_number.item())
+    _W = _norb(gdata.node_features)
+    active = (nds[:, NUM_ELEMENTS:NUM_ELEMENTS + _W] == 1)
+    inv = gdata.inv_data.detach().cpu().numpy()
+    ep = edge_pred.detach().cpu().numpy()
+    self_np = is_self.detach().cpu().numpy()
+    R_table = gdata.R_table.detach().cpu().numpy().astype(int)
+
+    hop_dict = np.zeros((N, _W), dtype=np.int64)
+    onsite_block = np.zeros((N, _W, _W, 2))
+    for e in np.nonzero(self_np)[0]:
+        onsite_block[inv[e, 0]] = ep[e]
+    ose, cnt = [], 0
+    for i in range(N):
+        for k in range(_W):
+            if active[i, k]:
+                ose.append(float(onsite_block[i, k, k, 0]))
+                hop_dict[i][k] = cnt
+                cnt += 1
+    num_wann = cnt
+
+    a1, a2, kf = inv[:, 0], inv[:, 1], inv[:, 2]
+    mag = np.sqrt(ep[..., 0] ** 2 + ep[..., 1] ** 2)
+    keep = (mag > hop_threshold) & active[a1][:, :, None] & active[a2][:, None, :]
+    e_i, s1_i, s2_i = np.nonzero(keep)
+    idx1 = hop_dict[a1[e_i], s1_i]
+    idx2 = hop_dict[a2[e_i], s2_i]
+    row_self = self_np[e_i]
+    ok = ~row_self | (idx1 < idx2)         # self block: upper triangle only
+    e_i, s1_i, s2_i, idx1, idx2 = e_i[ok], s1_i[ok], s2_i[ok], idx1[ok], idx2[ok]
+    vals = ep[e_i, s1_i, s2_i, 0] + 1j * ep[e_i, s1_i, s2_i, 1]
+    Rs = R_table[kf[e_i]]
+    r0 = (Rs == 0).all(axis=1) & ~self_np[e_i]
+    swap = r0 & (idx1 > idx2)              # tbmodels rejects R0 lower triangle
+    if swap.any():
+        idx1[swap], idx2[swap] = idx2[swap].copy(), idx1[swap].copy()
+        vals[swap] = np.conj(vals[swap])
+
+    shr = SparseHR(num_wann, ose, idx1, idx2, Rs, vals)
+    shr.cell = np.asarray(LM, dtype=float)
+    shr.positions = _orbital_positions_canonical(atoms, gdata.node_features)
+    return shr.to_tbmodels(uc=shr.cell)
+
+
 def build_hr_model(edge_pred,
                    onsite_pred,
                    gdata,
@@ -118,6 +243,11 @@ def build_hr_model(edge_pred,
     -------
     hr_model : tbmodels.Model populated with on-site energies and hops.
     """
+    if getattr(gdata, "R_table", None) is not None:
+        # distance-canonical (V2.0/INV) graph -> canonical backend
+        return _build_hr_model_canonical(edge_pred, onsite_pred,
+                                         gdata, LM, atoms, hop_threshold)
+
     _require_pybinding()
 
     # ---- Move user-supplied tensors to CPU at the boundary ----
@@ -129,7 +259,8 @@ def build_hr_model(edge_pred,
     edge_vectors = _to_cpu_tensor(gdata.edge_vectors)
 
     # ---- Normalize predictions to numpy with the expected shapes ----
-    edge_pred = edge_pred.reshape((gdata.edge_index).shape[1],18,18,2)
+    _W = _norb(gdata.node_features)
+    edge_pred = edge_pred.reshape((gdata.edge_index).shape[1],_W,_W,2)
     is_self_loop = (edge_vectors[:].norm(dim=-1) == 0)
     weights=(torch.sign(torch.abs((edge_vectors[:]).norm(dim=1))))
     weights=weights.view(-1, 1, 1, 1)
@@ -137,7 +268,7 @@ def build_hr_model(edge_pred,
     edge_pred[is_self_loop] = onsite_pred
 
     index=gdata.inv_data
-    HoppT=torch.zeros((gdata.atom_number.item(),gdata.atom_number.item(),len(NeighBrs),18,18,2))
+    HoppT=torch.zeros((gdata.atom_number.item(),gdata.atom_number.item(),len(NeighBrs),_W,_W,2))
     cnt=0
     for ed in index[:]:
         atm1=ed[0]
@@ -149,33 +280,34 @@ def build_hr_model(edge_pred,
     nds=gdata.node_features.cpu().numpy()
     num_wann=0
     for nd in nds:
-       num_wann=num_wann+np.sum(nd[109:])
+       num_wann=num_wann+np.sum(nd[NUM_ELEMENTS:NUM_ELEMENTS + _W])
     num_wann=int(num_wann)
-    hop_dict1=np.zeros((len(nds),18))
+    hop_dict1=np.zeros((len(nds),_W))
     lat1 = pb.Lattice(a1=LM[0],a2=LM[1],a3=LM[2])
     pos1=[]
     ose1=[]
     cnt=0
     for i in range(len(nds)):
-        for k in range(18):
+        for k in range(_W):
             if (nds[i][109:])[k]==1:
                 lat1.add_one_sublattice(str(cnt), atoms[i][1], onsite_energy=np.real(HoppT[i,i,0,int(k),int(k),0]))
                 ose1.append(np.real(HoppT[i,i,0,int(k),int(k),0]))
                 pos1.append(atoms[i][1])
                 hop_dict1[i][k]=cnt
                 cnt=cnt+1
-    hr_model = tbmodels.Model(on_site=ose1, dim=3, occ=1, pos=pos1, uc=LM)
+    _pos, _nsh = wrap_reduced(_reduced_positions(pos1, LM))   # wrap centres; hops are shifted with them below
+    hr_model = tbmodels.Model(on_site=ose1, dim=3, occ=1, pos=_pos, uc=LM)
     for l in (range(len(NeighBrs))):
         for atm1 in range(len(nds)):
-            for s1o in range(18):
+            for s1o in range(_W):
                 if nds[atm1][109:][s1o]==1:
                     for atm2 in range(len(nds)):
-                        for s2o in range(18):
+                        for s2o in range(_W):
                             if nds[atm2][109:][s2o]==1:
                                 if np.linalg.norm(HoppT[atm1,atm2,l,s1o,s2o,:])>0.01:
                                     try:
                                         lat1.add_one_hopping(NeighBrs[l],str(int(hop_dict1[atm1][s1o])),str(int(hop_dict1[atm2][s2o])),np.real(HoppT[atm1,atm2,l,s1o,s2o,0])+1j*np.real(HoppT[atm1,atm2,l,s1o,s2o,1]))
-                                        hr_model.add_hop(np.real(HoppT[atm1,atm2,l,s1o,s2o,0])+1j*np.real(HoppT[atm1,atm2,l,s1o,s2o,1]), int(hop_dict1[atm1][s1o]), int(hop_dict1[atm2][s2o]), NeighBrs[l])
+                                        hr_model.add_hop(np.real(HoppT[atm1,atm2,l,s1o,s2o,0])+1j*np.real(HoppT[atm1,atm2,l,s1o,s2o,1]), int(hop_dict1[atm1][s1o]), int(hop_dict1[atm2][s2o]), shift_R(NeighBrs[l], _nsh, int(hop_dict1[atm1][s1o]), int(hop_dict1[atm2][s2o])))
                                     except:
                                         continue
 
@@ -212,6 +344,11 @@ def build_hr_model_fast(edge_pred,
     `build_hr_model`'s output as long as `pb.Lattice` /
     `tbmodels.Model.add_hop` are deterministic — both are.
     """
+    if getattr(gdata, "R_table", None) is not None:
+        # distance-canonical (V2.0/INV) graph -> canonical backend
+        return _build_hr_model_canonical(edge_pred, onsite_pred,
+                                         gdata, LM, atoms, hop_threshold)
+
     _require_pybinding()
 
     # ---- Move user-supplied tensors to CPU at the boundary ----
@@ -223,7 +360,8 @@ def build_hr_model_fast(edge_pred,
     edge_vectors = _to_cpu_tensor(gdata.edge_vectors)
 
     # ---- Same preprocessing as build_hr_model ----
-    edge_pred = edge_pred.reshape((gdata.edge_index).shape[1], 18, 18, 2)
+    _W = _norb(gdata.node_features)
+    edge_pred = edge_pred.reshape((gdata.edge_index).shape[1], _W, _W, 2)
     is_self_loop = (edge_vectors[:].norm(dim=-1) == 0)
     weights = torch.sign(torch.abs(edge_vectors[:].norm(dim=1)))
     weights = weights.view(-1, 1, 1, 1)
@@ -236,7 +374,7 @@ def build_hr_model_fast(edge_pred,
     # we use those three columns as the multi-axis index into HoppT.
     inv_data = gdata.inv_data.cpu().numpy()         # [num_edges, 3]
     N = int(gdata.atom_number.item())
-    HoppT = torch.zeros((N, N, len(NeighBrs), 18, 18, 2))
+    HoppT = torch.zeros((N, N, len(NeighBrs), _W, _W, 2))
     HoppT[inv_data[:, 0], inv_data[:, 1], inv_data[:, 2]] = edge_pred
     HoppT = HoppT.detach().numpy()
     nds = gdata.node_features.cpu().numpy()
@@ -245,13 +383,13 @@ def build_hr_model_fast(edge_pred,
     # The per-atom orbital loop is N * 18 iterations max — negligible vs
     # the hop loop — so we leave it as Python. Behavioral equivalence to
     # the reference is the priority here.
-    hop_dict1 = np.zeros((len(nds), 18), dtype=np.int64)
+    hop_dict1 = np.zeros((len(nds), _W), dtype=np.int64)
     lat1 = pb.Lattice(a1=LM[0], a2=LM[1], a3=LM[2])
     pos1: List[list]  = []
     ose1: List[float] = []
     cnt = 0
     for i in range(len(nds)):
-        for k in range(18):
+        for k in range(_W):
             if (nds[i][109:])[k] == 1:
                 ose_val = float(np.real(HoppT[i, i, 0, int(k), int(k), 0]))
                 lat1.add_one_sublattice(str(cnt), atoms[i][1],
@@ -261,7 +399,8 @@ def build_hr_model_fast(edge_pred,
                 hop_dict1[i][k] = cnt
                 cnt += 1
 
-    hr_model = tbmodels.Model(on_site=ose1, dim=3, occ=1, pos=pos1, uc=LM)
+    _pos, _nsh = wrap_reduced(_reduced_positions(pos1, LM))   # wrap centres; hops are shifted with them below
+    hr_model = tbmodels.Model(on_site=ose1, dim=3, occ=1, pos=_pos, uc=LM)
 
     # ---- Vectorized hop selection ----
     # Transpose HoppT axes from
@@ -276,7 +415,7 @@ def build_hr_model_fast(edge_pred,
     # np.linalg.norm(HoppT_T, axis=-1).
     mag = np.sqrt(HoppT_T[..., 0] ** 2 + HoppT_T[..., 1] ** 2)
 
-    active = (nds[:, 109:127] == 1)                  # [N, 18] bool
+    active = (nds[:, NUM_ELEMENTS:NUM_ELEMENTS + _W] == 1)   # [N, norb] bool
     mask = (
         (mag > hop_threshold)
         & active[None, :, :, None, None]             # active[atm1, s1o]
@@ -314,7 +453,7 @@ def build_hr_model_fast(edge_pred,
         R_vec = NeighBrs[l]
         try:
             lat1.add_one_hopping(R_vec, str(idx1), str(idx2), val)
-            hr_model.add_hop(val, idx1, idx2, R_vec)
+            hr_model.add_hop(val, idx1, idx2, shift_R(R_vec, _nsh, idx1, idx2))
         except Exception:
             continue
 

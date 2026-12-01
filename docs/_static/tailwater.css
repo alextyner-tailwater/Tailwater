@@ -1,0 +1,27 @@
+/* Tailwater manual: calmer, more readable defaults on top of the Read the Docs theme */
+:root { --tw-accent: #0f6f73; --tw-ink: #1d2b2a; --tw-muted: #5b6b68; --tw-soft: #eef5f4; }
+.wy-nav-content { max-width: 920px; }
+.rst-content { color: var(--tw-ink); font-size: 16px; line-height: 1.65; }
+.rst-content p, .rst-content li { max-width: 72ch; }
+.rst-content h1 { font-weight: 650; letter-spacing: -0.01em; }
+.rst-content h2 { margin-top: 2.2em; padding-top: 0.4em; border-top: 1px solid #e3ebea; font-weight: 600; }
+.rst-content h3 { margin-top: 1.6em; font-weight: 600; }
+.wy-side-nav-search, .wy-nav-top { background: var(--tw-accent); }
+.wy-side-nav-search > a { font-weight: 650; }
+.rst-content a, .rst-content a:visited { color: var(--tw-accent); }
+.rst-content .admonition.note, .rst-content .admonition.tip { background: var(--tw-soft); }
+.rst-content .admonition.note .admonition-title, .rst-content .admonition.tip .admonition-title { background: var(--tw-accent); }
+.rst-content div[class^="highlight"] pre { font-size: 0.88em; line-height: 1.5; }
+.rst-content table.docutils td, .rst-content table.docutils th { white-space: normal; vertical-align: top; }
+.rst-content table.docutils { width: 100%; }
+.tw-lede { font-size: 1.15em; color: var(--tw-muted); max-width: 64ch; }
+.tw-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; margin: 1.2em 0 1.6em; }
+.tw-card { border: 1px solid #dbe6e4; border-radius: 6px; padding: 14px 16px; background: #fff; }
+.tw-card h4 { margin: 0 0 6px; font-size: 1em; }
+.tw-card p { margin: 0; font-size: 0.93em; color: var(--tw-muted); }
+.tw-card a { text-decoration: none; }
+/* "Please cite" boxes */
+.rst-content .admonition.tw-cite { background: #f7f9f9; border: 1px solid #dbe6e4; border-left: 3px solid #0f6f73; padding: 10px 14px; }
+.rst-content .admonition.tw-cite .admonition-title { background: transparent; color: #0f6f73; padding: 0; margin: 0 0 4px; font-weight: 600; }
+.rst-content .admonition.tw-cite .admonition-title::before { content: none; }
+.rst-content .admonition.tw-cite ul, .rst-content .admonition.tw-cite p { margin-bottom: 0; }

@@ -1,136 +1,56 @@
-Speeding up surface-state calculations
-======================================
+Working with large systems
+==========================
 
-``SurfaceGreensFunction`` and ``FermiArcMap`` solve a Lopez-Sancho
-recursion at every k-point on every energy. For realistic problems
-that's tens of thousands of dense complex-matrix factorizations — so
-they're the most CPU-hungry calculators in the package. Two knobs
-on each class control how that work is laid out:
+Tailwater Hamiltonians stay sparse, so supercells with thousands of atoms are practical on a workstation. This page
+collects the settings that keep large and repeated calculations fast.
 
-* **``n_jobs``** — k-point parallelism across worker processes.
-* **``chunk_size``** — energy-axis batch size on each k-point.
+Requesting many Hamiltonians
+----------------------------
 
-Both default to safe values, so existing code keeps working
-unchanged. Setting ``n_jobs=-1`` is the single biggest win.
+- Use :meth:`~tailwater.Client.compute_many` to send several structures at once (``max_workers`` in parallel).
+- Check the cost first with :meth:`~tailwater.Client.cost`, or ``dry_run=True`` on multi-structure workflows.
+- Build supercells, slabs and defects from a small cell's Hamiltonian where you can (:doc:`guide_supercells`). It is
+  exact and costs nothing.
+- Large cells take longer on the service; the client waits longer for them automatically.
 
+Band structures and DOS of large cells
+--------------------------------------
 
-TL;DR
------
+- **Bands.** Above 3000 orbitals only the bands nearest the energy zero are computed (``n_bands``, default 60). Ask for
+  this explicitly with ``near_fermi=True``.
+- **DOS.** ``method="auto"`` switches to the kernel polynomial method above a few thousand orbitals. Its resolution is
+  set by the number of moments; increase it for sharper features.
+- **k-points.** A large supercell needs fewer k-points: the Brillouin zone shrinks as the cell grows. For cells larger
+  than about 2 nm in every direction, a few k-points, or Γ alone, are often enough.
+- **Fat bands** and projected DOS need full eigenvectors, which limits them to about 2000 orbitals.
 
-Anywhere you call ``SurfaceGreensFunction`` or ``FermiArcMap``, just
-add ``n_jobs=-1``:
+Surface calculations
+--------------------
+
+The surface Green's function and Fermi-arc maps repeat the same calculation at every k-point. Add ``n_jobs=-1`` to
+spread the k-points over all CPU cores:
 
 .. code-block:: python
 
-    sgf = SurfaceGreensFunction(
-        model, surface=np.eye(3),
-        energies=np.linspace(-1, 1, 201),
-        k_path=[[0, 0.5, 0], [0, 0, 0], [0.333, 0.333, 0]],
-        k_labels=["M", r"$\Gamma$", "K"],
-        n_jobs=-1,                                 # <-- use every core
-    ).run()
+   res = mat.surface((0, 0, 1), energies=np.linspace(-1, 1, 201), n_jobs=-1)
 
-Results are bit-exact relative to ``n_jobs=1`` — no precision trade-off.
+This is typically 3 to 10 times faster and gives identical results. For runs that already take only a few seconds,
+starting the worker processes can cost more than it saves.
 
+``chunk_size`` sets how many energies are processed together for each k-point. Lower it if a dense energy grid on a
+thick principal layer runs out of memory.
 
-How much faster?
-----------------
+Transport
+---------
 
-Measured on a Bi\ :sub:`2`\ Se\ :sub:`3` slab (124 Wannier orbitals,
-slab dim 248), 16-core CPU:
+- For WannierBerri calculations, start from the default grid (:func:`tailwater.transport.suggest_grid`) and use
+  ``adpt`` refinement rather than a uniformly denser grid.
+- For cells with tens of thousands of orbitals, use KPM conductivity (:doc:`guide_transport`).
+- Quantum-transport devices with very wide leads run faster with the QuaTrEx engine, which can also use an NVIDIA
+  GPU.
 
-.. list-table::
-   :header-rows: 1
-   :widths: 40 20 20 20
+GPUs
+----
 
-   * - Run
-     - Serial
-     - ``n_jobs=-1``
-     - speedup
-   * - SurfaceGF, ``Nk=21, Nw=11, NN=8``
-     - 28.9 s
-     - 9.3 s
-     - 3.1×
-   * - SurfaceGF, ``Nk=51, Nw=51, NN=10``
-     - ~480 s
-     - 79 s
-     - 6×
-   * - FermiArcMap, ``Nx=Ny=12, NN=8``
-     - 14 s
-     - 3.5 s
-     - 4×
-
-Bigger problems get bigger speedups because the fixed worker-startup
-cost (~1 s/worker on macOS, faster on Linux) amortizes away. On a
-32+ core Linux machine, expect 10-12× on the larger problems.
-
-
-``n_jobs`` — k-point parallelism
---------------------------------
-
-Each k-point of the surface Green's function is fully independent of
-every other, so fanning them out across worker processes via
-``joblib`` is essentially free correctness-wise.
-
-==================  ===================================================
-``n_jobs=...``      Behavior
-==================  ===================================================
-``1`` *(default)*   Serial. No worker processes spawned.
-``-1``              Use every physical CPU core on the host.
-``N`` (any int)     Use exactly ``N`` worker processes.
-==================  ===================================================
-
-Each worker pins itself to **one BLAS thread** to avoid
-oversubscription — without that, ``N`` workers each spawning ``N``
-BLAS threads would thrash the cache and run slower than serial.
-
-A small caveat on macOS / Windows: ``joblib`` spawns workers fresh
-(not fork), so each one re-imports torch on startup. That adds ~1 s
-per worker, paid once per ``.run()`` call. For runs longer than ~10
-s the overhead is negligible; for runs that already complete in 2-3
-s, ``n_jobs=-1`` may not be worth it.
-
-
-``chunk_size`` — energy-axis batching
--------------------------------------
-
-For each k-point the Lopez-Sancho recursion is run as a single
-batched LAPACK pass over (a chunk of) the energy grid. Larger
-chunks ⇒ less Python dispatch overhead, more peak memory. The
-defaults are chosen so memory stays bounded even for very dense
-energy grids on thick slabs:
-
-============================  ================  ================
-Class                         Default chunk     What it batches
-============================  ================  ================
-``SurfaceGreensFunction``     ``256``           ``Nw`` energies
-``FermiArcMap``               ``128``           ``Nx·Ny`` k-points
-============================  ================  ================
-
-Pass a smaller value (e.g. ``32``) if you hit memory pressure on a
-thick slab, or a larger value if memory is plentiful and you want
-every (k, w) pair in one shot.
-
-
-Choosing what to set
---------------------
-
-* **Always set ``n_jobs=-1``** for any nontrivial run. It's a 3-10×
-  speedup with no precision cost.
-* **Leave ``chunk_size`` alone** unless you hit a memory error.
-  Lower it (``chunk_size=32`` or ``16``) to fix the error.
-* **Don't combine ``n_jobs=-1`` with ``device="cuda"``** — the GPU
-  is already a batched accelerator; spawning multiple host
-  processes that each grab a CUDA context will fight over the GPU.
-  Use one or the other.
-
-
-Implementation note
--------------------
-
-The Lopez-Sancho recursion uses two LAPACK ``solve`` calls per
-iteration with the same coefficient matrix; these are combined into
-a single multi-RHS solve so the LU factorization happens once. That
-plus batching across the energy axis accounts for the ~25-35%
-speedup at ``n_jobs=1``; the rest of the speedup at ``n_jobs > 1``
-comes from real cross-process parallelism on independent k-points.
+Calculations that accept ``device=`` can run on an NVIDIA GPU with ``device="cuda"``, and fine-tuning can also use
+Apple-silicon GPUs with ``device="mps"``. Everything works on the CPU.

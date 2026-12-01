@@ -45,27 +45,36 @@ argument of any forward-pass workflow.
 
 import os
 import time
+import warnings
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
 import tbmodels
 
-from .constants import NeighBrs
+from .constants import NeighBrs, NUM_ELEMENTS
 from .heads_only_model import load_heads_only_checkpoint
 from .subspace_utils import (
     Subspace_EigLoss,
     Subspace_H_MSE_Loss,
     Eigenvalue_Only_Loss,
+    construct_Hk_vectorized_subspace,
+    _build_full_orbital_mapping,
+    resolve_R_table,
 )
-from .finetune_heads import _DEFAULT_HEADS_CHECKPOINT, _build_kgrid
+from .finetune_heads import (_DEFAULT_HEADS_CHECKPOINT, _build_kgrid,
+                             data_family_of, default_heads_checkpoint_for)
 
 
 # ---------------------------------------------------------------------
-# 18-orbital basis: spatial label → spatial index
+# Orbital basis: spatial label → spatial index
 # ---------------------------------------------------------------------
 # Same convention as the rest of the package:
-#     orbital_index_in_18 = spatial_index * 2 + spin_index
+#     orbital_index = spatial_index * 2 + spin_index
+# Indices 0-8 are the legacy 18-slot basis (s, p, d). Indices 9-12 are V4's
+# added valence shells s'/p' (slots 18-25), which exist only for the model's
+# danger elements — the legacy 18 are the exact prefix, so an 18-slot dataset
+# simply never mentions the primed labels.
 SPATIAL_LABEL_TO_INDEX: Dict[str, int] = {
     "s":      0,
     "pz":     1,
@@ -76,17 +85,35 @@ SPATIAL_LABEL_TO_INDEX: Dict[str, int] = {
     "dyz":    6,
     "dx2-y2": 7,
     "dxy":    8,
+    "s2":     9,
+    "pz2":   10,
+    "px2":   11,
+    "py2":   12,
 }
+
+# Basis widths this module understands (spinful slots per atom).
+LEGACY_WANN = 18
+WANN_DIM_V4 = 26
+SUPPORTED_BASIS_SIZES = (LEGACY_WANN, WANN_DIM_V4)
 
 # Wannier90 shell → ordered list of spatial-orbital labels in the
 # canonical 18-basis order. Matches the row-major iteration order
 # `process_win` uses on the server side, so the compact orbital
 # indices in the user's hr-file line up with the (atom, orbital_in_18)
 # slots we read out below.
+# Shell GROUPS expand to their spatial members; INDIVIDUAL spatial labels
+# (pz, dxz, ...) are also accepted and pass through unchanged — needed for
+# reduced-projection datasets (e.g. graphene-family `C: pz`).
 _SHELL_TO_SPATIAL: Dict[str, List[str]] = {
+    **{lab: [lab] for lab in SPATIAL_LABEL_TO_INDEX},
     "s": ["s"],
     "p": ["pz", "px", "py"],
     "d": ["dz2", "dxz", "dyz", "dx2-y2", "dxy"],
+    # V4's added shells. "s'"/"p'" are accepted spellings of s2/p2.
+    "s2": ["s2"],
+    "p2": ["pz2", "px2", "py2"],
+    "s'": ["s2"],
+    "p'": ["pz2", "px2", "py2"],
 }
 
 # Compact-orbital count per atom → canonical Wannier shell combination.
@@ -106,59 +133,188 @@ _COUNT_TO_SHELLS: Dict[int, List[str]] = {
     18: ["s", "p", "d"],
 }
 
+# Enlarged (V4) per-atom counts. Only 26 (s+p+d+s'+p') is unambiguous: a count
+# like 16 reads as p+d in the legacy basis and as s+p+s'+p' in the enlarged one,
+# and an hr-file alone cannot say which. Ambiguous counts therefore stay OUT of
+# this table — inferring one would silently mislabel the orbitals, the exact
+# failure this module must not have. Callers hitting one must pass
+# `active_orbitals` explicitly.
+_COUNT_TO_SHELLS_V4: Dict[int, List[str]] = {
+    **_COUNT_TO_SHELLS,
+    26: ["s", "p", "d", "s2", "p2"],
+}
+_AMBIGUOUS_V4_COUNTS = {10, 16, 24}
+
 
 # ---------------------------------------------------------------------
 # Wannier90 .win parsing  (mirrors structure_io.process_win)
 # ---------------------------------------------------------------------
-def parse_win_projections(win_path: str) -> Dict[str, List[str]]:
-    """Parse the ``begin_projections / end_projections`` block of a .win file.
+_L_TO_SHELL = {0: "s", 1: "p", 2: "d"}
+_MR_LABELS = {1: ["pz", "px", "py"], 2: ["dz2", "dxz", "dyz", "dx2-y2", "dxy"]}
+_SECOND_SHELL = {"s": "s2", "p": "p2"}
 
-    Returns a dict mapping each element symbol to its list of shell
-    labels (``"s"``, ``"p"``, ``"d"``), in the order they appear on the
-    projection line. Example:
+
+def _win_block(win_path: str, name: str) -> List[str]:
+    """Lines of a ``begin <name>`` ... ``end <name>`` block (``begin_<name>`` spelling and comments accepted)."""
+    out: List[str] = []
+    inside = False
+    with open(win_path, "r") as f:
+        for raw in f:
+            line = raw.split("!", 1)[0].split("#", 1)[0].strip()
+            low = " ".join(line.lower().replace("_", " ").split())
+            if low == f"begin {name}":
+                inside = True
+                continue
+            if low == f"end {name}":
+                break
+            if inside and line:
+                out.append(line)
+    return out
+
+
+def _parse_projection_line(ln: str, win_path: str = "") -> Tuple[Tuple[str, object], List[str]]:
+    """One Wannier90 projection line -> ((kind, site), shells).
+
+    kind is "el" (an element symbol), "f" (fractional position) or "c" (Cartesian, Å). Shells use the Tailwater
+    labels: s, p, d, s2, p2 or single spatial orbitals (pz, dxy, ...). Accepts ``Mo: s, p, d``, ``Mo: s;p;d``,
+    ``f=0,0,0:l=0;l=1;l=2``, ``l=1,mr=1`` and the radial field ``:r=2``, which marks the s'/p' shells."""
+    fields = [x.strip() for x in ln.split(":")]
+    if len(fields) < 2:
+        raise ValueError(f"Malformed projection line in {win_path!r}: {ln!r}. Expected `site: shells`.")
+    site = fields[0].replace(" ", "")
+    low = site.lower()
+    if low.startswith("f=") or low.startswith("c="):
+        xyz = [float(x) for x in site[2:].split(",")]
+        if len(xyz) != 3:
+            raise ValueError(f"Bad site position in {win_path!r}: {ln!r}")
+        target = (low[0], np.array(xyz, dtype=float))
+    else:
+        target = ("el", site)
+    radial = 1
+    for extra in fields[2:]:
+        e = extra.replace(" ", "").lower()
+        if e.startswith("r="):
+            radial = int(e[2:])
+    shells: List[str] = []
+    for piece in [x for x in fields[1].replace(" ", "").split(";") if x]:
+        if piece.lower().startswith("l="):
+            kv = {}
+            for tok in piece.split(","):
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    kv.setdefault(k.lower(), []).append(v)
+                elif kv.get("mr") is not None:
+                    kv["mr"].append(tok)
+            l = int(kv["l"][0])
+            if l not in _L_TO_SHELL:
+                raise ValueError(f"Unsupported projection l={l} in {win_path!r} ({ln!r}); Tailwater uses s, p and d.")
+            if "mr" in kv and l > 0:
+                labs = [_MR_LABELS[l][int(m) - 1] for m in kv["mr"]]
+                if radial >= 2:
+                    raise ValueError(f"Single orbitals with r>=2 are not supported ({ln!r} in {win_path!r}).")
+                shells.extend(labs)
+            else:
+                shells.append(_L_TO_SHELL[l])
+        else:
+            shells.extend(x for x in piece.split(",") if x)
+    for sh in shells:
+        if sh not in _SHELL_TO_SPATIAL:
+            raise ValueError(f"Unknown shell label {sh!r} in {win_path!r} ({ln!r}). "
+                             f"Supported: {sorted(_SHELL_TO_SPATIAL)} or l=0/1/2.")
+    if radial >= 2:
+        if any(sh not in ("s", "p", "s2", "p2") for sh in shells):
+            raise ValueError(f"r>=2 is only supported for the s'/p' shells ({ln!r} in {win_path!r}).")
+        shells = [_SECOND_SHELL.get(sh, sh) for sh in shells]
+    shells = [{"s'": "s2", "p'": "p2"}.get(sh, sh) for sh in shells]
+    return target, shells
+
+
+def _append_shells(have: List[str], new: List[str]) -> List[str]:
+    """A repeated s / p on the same atom is its s' / p' (the model's extra shells)."""
+    out = list(have)
+    for sh in new:
+        if sh in _SECOND_SHELL and sh in out:
+            sh = _SECOND_SHELL[sh]
+        if sh in out:
+            raise ValueError(f"shell {sh!r} listed twice for one atom")
+        out.append(sh)
+    return out
+
+
+def parse_win_projections(win_path: str) -> Dict[str, List[str]]:
+    """Parse the projections block of a .win file into ``{element: [shells]}``.
+
+    Element lines only (``Bi: s, p, d`` / ``Se: s;p``, also ``l=`` syntax and a second ``r=2`` line for s'/p').
+    Example:
 
         Bi : s, p, d
         Se : s, p
 
-    becomes ``{"Bi": ["s", "p", "d"], "Se": ["s", "p"]}``.
+    becomes ``{"Bi": ["s", "p", "d"], "Se": ["s", "p"]}``. A block written per site (``f=...`` / ``c=...``
+    lines, as :func:`tailwater.dft.write_wannier_inputs` writes it) has no per-element answer: use
+    :func:`parse_win_site_projections`.
     """
-    with open(win_path, "r") as f:
-        lines = f.readlines()
-    inside  = False
-    proj_lines: List[str] = []
-    for line in lines:
-        line = line.strip()
-        if line.lower().startswith("begin_projections"):
-            inside = True; continue
-        if line.lower().startswith("end_projections"):
-            break
-        if inside and line:
-            proj_lines.append(line)
-
-    if not proj_lines:
+    lines = _win_block(win_path, "projections")
+    if not lines:
         raise ValueError(
             f"No projections block found in {win_path!r}. Expected lines "
-            f"between `begin_projections` and `end_projections`."
+            f"between `begin projections` and `end projections`."
         )
-
     out: Dict[str, List[str]] = {}
-    for ln in proj_lines:
-        cleaned = ln.replace(" ", "")
-        if ":" not in cleaned:
-            raise ValueError(
-                f"Malformed projection line in {win_path!r}: {ln!r}. "
-                f"Expected `Element: shell, shell, ...`."
-            )
-        sym, orb_str = cleaned.split(":", 1)
-        shells = [s for s in orb_str.split(",") if s]
-        for sh in shells:
-            if sh not in _SHELL_TO_SPATIAL:
-                raise ValueError(
-                    f"Unknown shell label {sh!r} for element {sym!r} in "
-                    f"{win_path!r}. Supported: {sorted(_SHELL_TO_SPATIAL)}."
-                )
-        out[sym] = shells
+    for ln in lines:
+        (kind, site), shells = _parse_projection_line(ln, win_path)
+        if kind != "el":
+            raise ValueError(f"{win_path!r} lists projections per site ({ln!r}); use parse_win_site_projections.")
+        out[site] = _append_shells(out.get(site, []), shells)
     return out
+
+
+def parse_win_site_projections(win_path: str) -> List[List[str]]:
+    """Per-atom shells, in .win atom order, from element lines and/or per-site ``f=`` / ``c=`` lines.
+
+    Lines for the same atom accumulate in order; a second s or p (or one with ``r=2``) is that atom's s' / p'.
+    Element lines repeated for an element with several atoms are refused: Wannier90 then orders the functions
+    line by line, not atom by atom, and the hr-file's per-atom blocks would be split."""
+    lines = _win_block(win_path, "projections")
+    if not lines:
+        raise ValueError(f"No projections block found in {win_path!r}.")
+    atoms = parse_win_atoms(win_path)
+    lat = parse_win_lattice(win_path)
+    cart = np.array([p for _, p in atoms], dtype=float)
+    frac = cart @ np.linalg.inv(lat)
+    per: List[List[str]] = [[] for _ in atoms]
+    el_lines: Dict[str, int] = {}
+    for ln in lines:
+        (kind, site), shells = _parse_projection_line(ln, win_path)
+        if kind == "el":
+            idx = [i for i, (sym, _) in enumerate(atoms) if sym == site]
+            if not idx:
+                continue
+            el_lines[site] = el_lines.get(site, 0) + 1
+            if el_lines[site] > 1 and len(idx) > 1:
+                raise ValueError(
+                    f"{win_path!r}: element {site!r} has {len(idx)} atoms and more than one projection line. "
+                    f"Wannier90 orders those functions line by line, so each atom's orbitals are not contiguous; "
+                    f"write one line per site (f=x,y,z:...) instead, as tailwater.dft.write_wannier_inputs does.")
+        elif kind == "f":
+            d = frac - site[None, :]
+            d -= np.round(d)
+            idx = [int(i) for i in np.where(np.linalg.norm(d @ lat, axis=1) < 1e-3)[0]]
+        else:
+            idx = [int(i) for i in np.where(np.linalg.norm(cart - site[None, :], axis=1) < 1e-3)[0]]
+        if not idx:
+            raise ValueError(f"{win_path!r}: projection line {ln!r} matches no atom.")
+        for i in idx:
+            try:
+                per[i] = _append_shells(per[i], shells)
+            except ValueError as exc:
+                raise ValueError(f"{win_path!r}, atom {i} ({atoms[i][0]}): {exc}") from None
+    for i, sh in enumerate(per):
+        if not sh:
+            raise ValueError(
+                f"Atom {atoms[i][0]!r} (#{i}) in {win_path!r} has no projection. Add it (e.g. "
+                f"`{atoms[i][0]}: s, p, d`) or remove the atom.")
+    return per
 
 
 def parse_win_fermi_energy(win_path: str) -> Optional[float]:
@@ -218,31 +374,39 @@ def parse_win_fermi_energy(win_path: str) -> Optional[float]:
 
 
 def parse_win_atoms(win_path: str) -> List[Tuple[str, List[float]]]:
-    """Parse the ``begin atoms_cart / end atoms_cart`` block.
+    """Parse the ``atoms_cart`` (or ``atoms_frac``) block.
 
-    Returns ``[(element_symbol, [x, y, z]), ...]`` in the order the
-    atoms appear in the file. This is the same order the compact
+    Returns ``[(element_symbol, [x, y, z]), ...]`` in Å Cartesian, in the
+    order the atoms appear in the file. This is the same order the compact
     orbital indices follow in the user's hr-file.
     """
-    with open(win_path, "r") as f:
-        lines = f.readlines()
-    inside = False
+    BOHR_TO_ANG = 0.529177210903
     atoms: List[Tuple[str, List[float]]] = []
+    lines = _win_block(win_path, "atoms cart")
+    frac = False
+    if not lines:
+        lines = _win_block(win_path, "atoms frac")
+        frac = bool(lines)
+    factor = 1.0
     for line in lines:
-        line = line.strip()
-        if line.lower().startswith("begin atoms_cart"):
-            inside = True; continue
-        if line.lower().startswith("end atoms_cart"):
-            break
-        if inside and line:
-            parts = line.split()
-            if len(parts) >= 4:
-                atoms.append((parts[0], [float(x) for x in parts[1:4]]))
+        low = line.lower()
+        if low in ("angstrom", "ang"):
+            factor = 1.0; continue
+        if low == "bohr":
+            factor = BOHR_TO_ANG; continue
+        parts = line.split()
+        if len(parts) >= 4:
+            sym = "".join(c for c in parts[0] if c.isalpha())
+            atoms.append((sym[:1].upper() + sym[1:].lower(), [float(x) for x in parts[1:4]]))
     if not atoms:
         raise ValueError(
-            f"No atoms_cart block found in {win_path!r}. Expected lines "
-            f"between `begin atoms_cart` and `end atoms_cart`."
+            f"No atoms_cart / atoms_frac block found in {win_path!r}."
         )
+    if frac:
+        lat = parse_win_lattice(win_path)
+        atoms = [(sym, list(np.asarray(f) @ lat)) for sym, f in atoms]
+    else:
+        atoms = [(sym, [x * factor for x in p]) for sym, p in atoms]
     return atoms
 
 
@@ -350,21 +514,47 @@ def active_orbitals_from_win(win_path: str) -> List[List[str]]:
         :func:`prepare_finetune_target` /
         :func:`build_active_mask` / :func:`build_edge_targets_from_hr`.
     """
-    projections = parse_win_projections(win_path)
-    atoms       = parse_win_atoms(win_path)
-
     out: List[List[str]] = []
-    for sym, _pos in atoms:
-        if sym not in projections:
-            raise ValueError(
-                f"Atom {sym!r} in {win_path!r} has no matching entry in the "
-                f"projections block. Add it (e.g. `{sym}: s, p, d`) or remove "
-                f"the atom."
-            )
+    for shells in parse_win_site_projections(win_path):
         spatial: List[str] = []
-        for sh in projections[sym]:
+        for sh in shells:
             spatial.extend(_SHELL_TO_SPATIAL[sh])
         out.append(spatial)
+    return out
+
+
+def _hr_atom_block_sizes(hr_model, pos_tol: float = 1e-6) -> List[int]:
+    """Per-atom orbital counts of an hr-file, grouping consecutive orbitals at the same position."""
+    pos = np.asarray(hr_model.pos)
+    if len(pos) == 0:
+        return []
+    sizes = [1]
+    for i in range(1, len(pos)):
+        if np.linalg.norm(pos[i] - pos[i - 1]) <= pos_tol:
+            sizes[-1] += 1
+        else:
+            sizes.append(1)
+    return sizes
+
+
+def active_orbitals_from_graph(gdata, hr_model=None) -> Optional[List[List[str]]]:
+    """Per-atom spatial-orbital labels from the embedding graph's own orbital flags (the server's layout).
+
+    The API marks every slot the model predicts for each atom in ``node_features[:, 109:109+norb]``; a target computed
+    by the same API (or Wannierized with the same projections, extra shells included -- e.g. s+p+d+s' on Mo, all
+    26 slots on Cu) has exactly that layout. Returns None when ``hr_model`` is given and any atom's orbital count
+    differs from the flagged count (a restricted DFT projection), so callers can fall back to other inference."""
+    norb = int(gdata.node_features.shape[1]) - NUM_ELEMENTS
+    if norb not in SUPPORTED_BASIS_SIZES:
+        return None
+    flags = np.asarray(gdata.node_features[:, NUM_ELEMENTS:NUM_ELEMENTS + norb].detach().cpu().numpy()
+                       if hasattr(gdata.node_features, "detach") else gdata.node_features[:, NUM_ELEMENTS:])
+    inv = {v: k for k, v in SPATIAL_LABEL_TO_INDEX.items()}
+    out = [[inv[i] for i in range(norb // 2) if flags[a, 2 * i] > 0.5] for a in range(flags.shape[0])]
+    if hr_model is not None:
+        sizes = _hr_atom_block_sizes(hr_model)
+        if sizes != [2 * len(o) for o in out]:
+            return None
     return out
 
 
@@ -372,6 +562,7 @@ def infer_active_orbitals_from_hr(
     hr_model: tbmodels.Model,
     *,
     pos_tol: float = 1e-6,
+    norb: int = LEGACY_WANN,
 ) -> List[List[str]]:
     """Derive per-atom active-orbital labels from the hr-file alone.
 
@@ -425,20 +616,32 @@ def infer_active_orbitals_from_hr(
         else:
             blocks.append([i])
 
+    table = _COUNT_TO_SHELLS_V4 if int(norb) == WANN_DIM_V4 else _COUNT_TO_SHELLS
     out: List[List[str]] = []
     for block in blocks:
         count = len(block)
-        if count not in _COUNT_TO_SHELLS:
+        if int(norb) == WANN_DIM_V4 and count in _AMBIGUOUS_V4_COUNTS:
+            raise ValueError(
+                f"Atom block of size {count} is ambiguous in the enlarged "
+                f"(26-slot) basis: it reads as "
+                f"{_COUNT_TO_SHELLS.get(count)} in the legacy basis and could "
+                f"equally be a primed combination (e.g. 16 = s+p+s'+p'). The "
+                f"hr-file alone cannot distinguish them, so pass "
+                f"`active_orbitals` explicitly to `prepare_finetune_target` "
+                f"(or keep a .win whose projections block matches the file)."
+            )
+        if count not in table:
             raise ValueError(
                 f"Atom block of size {count} cannot be mapped to a standard "
                 f"Wannier shell combination. Supported per-atom compact "
-                f"counts are: {sorted(_COUNT_TO_SHELLS)} "
-                f"(s↑↓=2, p↑↓=6, d↑↓=10, and their canonical sums). "
+                f"counts are: {sorted(table)} "
+                f"(s↑↓=2, p↑↓=6, d↑↓=10, and their canonical sums; the V4 "
+                f"enlarged basis adds s'↑↓=2, p'↑↓=6 -> 26). "
                 f"If your model uses a non-standard projection, pass "
                 f"`active_orbitals` explicitly to `prepare_finetune_target`."
             )
         spatial: List[str] = []
-        for sh in _COUNT_TO_SHELLS[count]:
+        for sh in table[count]:
             spatial.extend(_SHELL_TO_SPATIAL[sh])
         out.append(spatial)
     return out
@@ -447,27 +650,34 @@ def infer_active_orbitals_from_hr(
 # ---------------------------------------------------------------------
 # Active-orbital mask construction
 # ---------------------------------------------------------------------
-def build_active_mask(active_orbitals: Sequence[Sequence[str]]) -> np.ndarray:
-    """Convert per-atom spatial-orbital lists into the 18-flag active mask.
+def build_active_mask(active_orbitals: Sequence[Sequence[str]],
+                      norb: int = LEGACY_WANN) -> np.ndarray:
+    """Convert per-atom spatial-orbital lists into the orbital-flag active mask.
 
     Args
     ----
     active_orbitals : sequence of (sequence of str)
         ``active_orbitals[a]`` lists the spatial orbital labels
         present on atom ``a`` (subset of
-        ``{"s", "pz", "px", "py", "dz2", "dxz", "dyz", "dx2-y2", "dxy"}``).
+        ``{"s", "pz", "px", "py", "dz2", "dxz", "dyz", "dx2-y2", "dxy"}``,
+        plus ``{"s2", "pz2", "px2", "py2"}`` on a 26-slot V4 basis).
         Each spatial slot covers BOTH spin partners automatically.
+    norb : int, default 18
+        Basis width: 18 (legacy s,p,d) or 26 (V4, adding s'/p').
 
     Returns
     -------
-    np.ndarray of shape ``(num_atoms, 18)``, float
+    np.ndarray of shape ``(num_atoms, norb)``, float
         ``1.0`` at orbital positions ``(spatial*2, spatial*2+1)`` for
         every spatial label in ``active_orbitals[a]``, ``0.0`` elsewhere.
         This is the array that lives at
-        ``gdata.node_features[a, 109:127]``.
+        ``gdata.node_features[a, 109:109+norb]``.
     """
+    norb = int(norb)
+    if norb not in SUPPORTED_BASIS_SIZES:
+        raise ValueError(f"unsupported basis width {norb}; expected one of {SUPPORTED_BASIS_SIZES}")
     num_atoms = len(active_orbitals)
-    mask = np.zeros((num_atoms, 18), dtype=np.float32)
+    mask = np.zeros((num_atoms, norb), dtype=np.float32)
     for a, spatial_list in enumerate(active_orbitals):
         for sp_label in spatial_list:
             if sp_label not in SPATIAL_LABEL_TO_INDEX:
@@ -476,6 +686,13 @@ def build_active_mask(active_orbitals: Sequence[Sequence[str]]) -> np.ndarray:
                     f"Valid labels: {sorted(SPATIAL_LABEL_TO_INDEX)}."
                 )
             sp_idx = SPATIAL_LABEL_TO_INDEX[sp_label]
+            if sp_idx * 2 + 1 >= norb:
+                raise ValueError(
+                    f"orbital {sp_label!r} on atom {a} needs slot "
+                    f"{sp_idx * 2}-{sp_idx * 2 + 1}, beyond this graph's {norb}-slot "
+                    f"basis. The primed shells (s2/p2) exist only in the V4 "
+                    f"26-slot basis — check that the graph came from a V4 model."
+                )
             mask[a, sp_idx * 2]     = 1.0
             mask[a, sp_idx * 2 + 1] = 1.0
     return mask
@@ -518,8 +735,9 @@ def build_edge_targets_from_hr(
     active_orbitals: Sequence[Sequence[str]],
     *,
     fermi_shift: float = 0.0,
+    norb: Optional[int] = None,
 ) -> torch.Tensor:
-    """Fill ``edge_targets[num_edges, 18, 18, 2]`` from the user's hr.
+    """Fill ``edge_targets[num_edges, norb, norb, 2]`` from the user's hr.
 
     For each PyG edge ``e = (atm1, atm2, R)`` and each orbital pair
     ``(orbital_in_18_i, orbital_in_18_j)`` that is active on its atom,
@@ -553,18 +771,38 @@ def build_edge_targets_from_hr(
 
     Returns
     -------
-    torch.Tensor of shape ``(num_edges, 18, 18, 2)``, float32
+    torch.Tensor of shape ``(num_edges, norb, norb, 2)``, float32
         ``[e, orbital_i, orbital_j, 0]`` and ``[..., 1]`` are the
         real and imaginary parts of the ``(orbital_i, orbital_j)``
         matrix element on edge ``e``.
     """
+    # Basis width: taken from the graph the targets must line up with (18 legacy
+    # / 26 V4), never assumed. A wrong width here writes the target block into
+    # the wrong slots instead of failing, so it is resolved once, up front.
+    if norb is None:
+        norb = int(gdata.node_features.shape[1]) - NUM_ELEMENTS
+    norb = int(norb)
+    if norb not in SUPPORTED_BASIS_SIZES:
+        raise ValueError(
+            f"graph has {norb} orbital flags; expected one of {SUPPORTED_BASIS_SIZES}")
+
     # Resolve and sanity-check the orbital map.
     mapping, n_compact = _compact_orbital_map(active_orbitals)
-    if n_compact != int(hr_model.size):
+    spin_lift = False
+    if 2 * int(hr_model.size) == n_compact:
+        # SPINLESS hr (no SOC): one Wannier function per spatial orbital.
+        # Lift to the model's spinful basis as H_spinful = H_spinless x I_2
+        # (spin-degenerate, zero spin-flip). kron(H, I2) lands each element at
+        # compact index 2*spatial + spin — exactly _compact_orbital_map's
+        # (spatial-outer, spin-inner) ordering.
+        spin_lift = True
+        print(f"[targets] spinless hr detected (size {hr_model.size} = "
+              f"n_compact/2): applying spin-degenerate lift H x I2.")
+    elif n_compact != int(hr_model.size):
         raise ValueError(
             f"Orbital-map size ({n_compact}) does not match hr_model.size "
-            f"({hr_model.size}). Check that `active_orbitals` matches the "
-            f"projection scheme of the hr-file."
+            f"({hr_model.size}) or its spinless half. Check that "
+            f"`active_orbitals` matches the projection scheme of the hr-file."
         )
 
     inv_data     = gdata.inv_data.detach().cpu().numpy()        # [num_edges, 3]
@@ -583,18 +821,34 @@ def build_edge_targets_from_hr(
 
     # Cache the R-blocks as dense complex arrays (one per stored R).
     hop_cache: Dict[Tuple[int, int, int], np.ndarray] = {}
+    _I2 = np.eye(2, dtype=complex)
     for R, blk in hr_model.hop.items():
         R_tup = tuple(int(x) for x in R)
         arr   = np.asarray(blk.toarray() if hasattr(blk, "toarray") else blk,
                            dtype=complex)
+        if spin_lift:
+            arr = np.kron(arr, _I2)
         hop_cache[R_tup] = arr
 
-    targets = np.zeros((num_edges, 18, 18, 2), dtype=np.float32)
+    targets = np.zeros((num_edges, norb, norb, 2), dtype=np.float32)
+
+    # NEW-format graphs index a per-graph R table and store bonds in a
+    # geometric canonical direction, so the stored R can be EITHER sign of a
+    # pair while tbmodels' hop dict keeps only one canonical half. On the new
+    # format we therefore also look up the hermitian partner (-R, transposed
+    # conjugate block). Legacy graphs (no R_table) keep the exact old lookup.
+    _Rt = getattr(gdata, "R_table", None)
+    _new_fmt = _Rt is not None
+    R_lookup = _Rt.detach().cpu().numpy().astype(int) if _new_fmt else NeighBrs
 
     for e in range(num_edges):
         atm1, atm2, R_idx = int(inv_data[e, 0]), int(inv_data[e, 1]), int(inv_data[e, 2])
-        R_vec = tuple(int(x) for x in NeighBrs[R_idx])
+        R_vec = tuple(int(x) for x in R_lookup[R_idx])
         blk   = hop_cache.get(R_vec)
+        conj_partner = False
+        if blk is None and _new_fmt:
+            blk = hop_cache.get(tuple(-x for x in R_vec))
+            conj_partner = blk is not None
         if blk is None:
             continue                                # target stays zero
         is_self_loop = bool(np.linalg.norm(edge_vectors[e]) == 0)
@@ -604,7 +858,7 @@ def build_edge_targets_from_hr(
             ci = mapping[(atm1, orbital_i)]
             for orbital_j in active_per_atom[atm2]:
                 cj = mapping[(atm2, orbital_j)]
-                val = scale * blk[ci, cj]
+                val = scale * (np.conj(blk[cj, ci]) if conj_partner else blk[ci, cj])
                 if is_self_loop and orbital_i == orbital_j:
                     val = val - fermi_shift
                 targets[e, orbital_i, orbital_j, 0] = float(val.real)
@@ -625,8 +879,15 @@ def prepare_finetune_target(
     fermi_shift: Optional[float] = None,
     out_path: Optional[str] = None,
     name: Optional[str] = None,
+    stage1="auto",
 ) -> dict:
     """Build a per-material training/validation item.
+
+    ``stage1`` : the built-in long-range shift becomes a fixed layer after the heads
+    (tailwater.stage1_layer), so the heads are fitted with H = H_heads + U against your
+    Wannier Hamiltonian -- the same H the API serves for the fine-tuned head. "auto" uses the
+    latents stored in the embeddings file (fetch_embeddings_with_stage1) or an lr_heads.npz
+    next to it; False trains the heads alone.
 
     Merges the API-supplied embedding (PyG ``Data`` with ``f_out`` /
     ``edge_feat`` from the backbone) with user-supplied targets
@@ -706,6 +967,9 @@ def prepare_finetune_target(
             f"Got top-level type {type(embed_pkg).__name__}."
         )
     gdata = embed_pkg["data"]
+    from .stage1_layer import resolve_stage1
+    resolve_stage1(gdata, stage1, embed_path, atoms=embed_pkg.get("atoms"), LM=embed_pkg.get("LM"),
+                   payload=embed_pkg)
 
     # Resolve the hr-model
     from .sparse import SparseHR
@@ -760,6 +1024,12 @@ def prepare_finetune_target(
                 expected = sum(2 * len(o) for o in win_orbitals)
                 if expected == int(hr_model.size):
                     active_orbitals = win_orbitals
+                elif expected == 2 * int(hr_model.size):
+                    # SPINLESS hr with a matching .win projection: one Wannier
+                    # function per spatial orbital (no SOC). Keep the .win
+                    # orbitals — build_edge_targets_from_hr applies the
+                    # spin-degenerate lift H x I2 downstream.
+                    active_orbitals = win_orbitals
                 else:
                     tag = (f" [{name}]" if name else "")
                     print(f"[prepare_finetune_target]{tag} .win projection "
@@ -772,7 +1042,14 @@ def prepare_finetune_target(
         if active_orbitals is None:
             # Either no .win path supplied, the parse failed, or the
             # .win disagreed with the hr — derive from hr topology.
-            active_orbitals = infer_active_orbitals_from_hr(hr_model)
+            # First choice: the embedding graph's own orbital flags, when every atom's orbital count matches them
+            # (any target computed by the API, extra shells included: Mo s+p+d+s', Cu s+p+d+s'+p'). Otherwise
+            # infer shells from the per-atom counts, with the table that matches the graph's basis width.
+            active_orbitals = active_orbitals_from_graph(gdata, hr_model)
+            if active_orbitals is None:
+                _norb_graph = int(gdata.node_features.shape[1]) - NUM_ELEMENTS
+                active_orbitals = infer_active_orbitals_from_hr(
+                    hr_model, norb=_norb_graph if _norb_graph in SUPPORTED_BASIS_SIZES else LEGACY_WANN)
 
     # Resolve fermi_shift: explicit user value > .win `fermi_energy` keyword > 0.
     if fermi_shift is None:
@@ -801,17 +1078,27 @@ def prepare_finetune_target(
             f"structure as the one uploaded to the API."
         )
 
-    # Build the (num_edges, 18, 18, 2) target tensor and unsqueeze the
+    # Basis width of THIS graph: 18 for the legacy/INV families, 26 for V4.
+    # node_features[:, 109:127] is a valid slice on a 26-wide graph too, so
+    # hard-coding it would silently write the mask into the legacy slots and
+    # leave the s'/p' flags at whatever the API set — wrong, with no error.
+    norb = int(gdata.node_features.shape[1]) - NUM_ELEMENTS
+    if norb not in SUPPORTED_BASIS_SIZES:
+        raise ValueError(
+            f"embedding graph has {norb} orbital flags; expected one of "
+            f"{SUPPORTED_BASIS_SIZES}")
+
+    # Build the (num_edges, norb, norb, 2) target tensor and unsqueeze the
     # leading K-axis the subspace losses expect.
     targets = build_edge_targets_from_hr(
-        gdata, hr_model, active_orbitals, fermi_shift=fermi_shift,
+        gdata, hr_model, active_orbitals, fermi_shift=fermi_shift, norb=norb,
     )
-    gdata.edge_targets = targets.unsqueeze(1)        # (num_edges, 1, 18, 18, 2)
+    gdata.edge_targets = targets.unsqueeze(1)        # (num_edges, 1, norb, norb, 2)
 
-    # Stamp the user-supplied active mask into node_features[:, 109:127].
-    active_mask = build_active_mask(active_orbitals)
+    # Stamp the user-supplied active mask into node_features[:, 109:109+norb].
+    active_mask = build_active_mask(active_orbitals, norb=norb)
     nf = gdata.node_features.clone()
-    nf[:, 109:127] = torch.from_numpy(active_mask).to(nf.dtype)
+    nf[:, NUM_ELEMENTS:NUM_ELEMENTS + norb] = torch.from_numpy(active_mask).to(nf.dtype)
     gdata.node_features = nf
 
     if name is None:
@@ -1062,21 +1349,13 @@ def prepare_finetune_targets_from_directory(
                 print(f"  [skip] {name}: structure_from_win failed: "
                       f"{type(exc).__name__}: {exc}")
                 continue
-            embed_stem = os.path.splitext(embedding_filename)[0]
-            api_kwargs = dict(
-                structure         = structure,
-                user              = user,
-                password          = password,
-                output_path       = sd,
-                filename          = embed_stem,
-                return_embeddings = True,
-                save_cif          = False,
-            )
-            if api_url is not None:
-                api_kwargs["api_url"] = api_url
-            print(f"  [api]  {name}: calling /upload_structure_and_download_embeddings/ ...")
+            # Embeddings with the built-in long-range shift stored inside the file , so the fine-tune trains
+            # the heads with the long-range shift in the loop; nothing extra is written into the folder (its *.npz is the target).
+            from .stage1_layer import fetch_embeddings_with_stage1
+            print(f"  [api]  {name}: fetching embeddings (+ long-range latents) ...")
             try:
-                response = tw_api_call(**api_kwargs)
+                response = fetch_embeddings_with_stage1(structure, user, password,
+                                                        os.path.join(sd, embedding_filename), api_url=api_url)
             except Exception as exc:
                 if strict:
                     raise
@@ -1131,7 +1410,9 @@ def prepare_finetune_targets_from_directory(
             continue
 
         edges = int(item["gdata"].edge_targets.shape[0])
-        active = int(item["gdata"].node_features[:, 109:127].sum())
+        # Count over the graph's own flag width, so a 26-slot V4 graph does not
+        # report only its legacy orbitals.
+        active = int(item["gdata"].node_features[:, NUM_ELEMENTS:].sum())
         print(f"  [ok]   {name}: {edges} edges, {active} active orbitals  "
               f"(embed={os.path.basename(emb)}, win={os.path.basename(win)}, "
               f"hr={os.path.basename(hrp)})")
@@ -1139,6 +1420,198 @@ def prepare_finetune_targets_from_directory(
 
     print(f"\nPrepared {len(items)} materials"
           f"{f' ({len(skipped)} skipped)' if skipped else ''}.")
+    return items
+
+
+# ---------------------------------------------------------------------
+# VBM alignment (second pass, for semiconductors / insulators)
+# ---------------------------------------------------------------------
+def _band_edges_from_gdata(gdata, k_mesh: Tuple[int, int, int] = (4, 4, 4)) -> dict:
+    """VBM / CBM / gap of the graph's TARGET Hamiltonian on a uniform k-mesh.
+
+    Diagonalizes the FULL target H(k) built from ``gdata.edge_targets`` — the
+    same construction :func:`Subspace_EigLoss` uses for its band reference —
+    on an ``nx*ny*nz`` Monkhorst-Pack grid, then applies the same convention
+    as :func:`wannier_wizard.compute_band_edges`: VBM = highest eigenvalue
+    below 0, CBM = lowest above 0. This assumes the current zero of energy is
+    ~E_F (true once the material is Fermi-aligned), so "below/above 0" means
+    occupied/empty. Returns a dict with keys vbm / cbm / gap / is_metal /
+    num_wann (vbm/cbm/gap may be None in degenerate one-sided spectra).
+    """
+    nx, ny, nz = (int(x) for x in k_mesh)
+    kv = torch.tensor(
+        [[i / nx, j / ny, k / nz]
+         for i in range(nx) for j in range(ny) for k in range(nz)],
+        dtype=torch.float32,
+    )
+    target      = gdata.edge_targets[:, 0, :, :, :]              # [E, 18, 18, 2]
+    target_cplx = target[..., 0] + 1j * target[..., 1]
+    full_map, num_wann = _build_full_orbital_mapping(gdata.node_features)
+    if num_wann < 1:
+        return {"vbm": None, "cbm": None, "gap": None,
+                "is_metal": True, "num_wann": num_wann}
+    NBt, _canon = resolve_R_table(gdata, NeighBrs, torch.device("cpu"))
+    Hk  = construct_Hk_vectorized_subspace(
+        target_cplx, gdata.inv_data, full_map, num_wann,
+        kv, NBt, torch.device("cpu"), threshold=0.0,
+        canonical_storage=_canon,
+    )
+    eigs = torch.linalg.eigvalsh(Hk).flatten().cpu().numpy()
+    neg  = eigs[eigs < 0.0]
+    pos  = eigs[eigs > 0.0]
+    if neg.size == 0 and pos.size == 0:
+        return {"vbm": 0.0, "cbm": 0.0, "gap": 0.0, "is_metal": True, "num_wann": num_wann}
+    if neg.size == 0:
+        return {"vbm": None, "cbm": float(pos.min()), "gap": None, "is_metal": True, "num_wann": num_wann}
+    if pos.size == 0:
+        return {"vbm": float(neg.max()), "cbm": None, "gap": None, "is_metal": True, "num_wann": num_wann}
+    vbm, cbm = float(neg.max()), float(pos.min())
+    gap = cbm - vbm
+    return {"vbm": vbm, "cbm": cbm, "gap": gap,
+            "is_metal": gap <= 0.0, "num_wann": num_wann}
+
+
+def align_target_to_vbm(item: dict, k_mesh: Tuple[int, int, int] = (6, 6, 6),
+                        min_gap: float = 0.1, if_metal: str = "skip",
+                        verbose: bool = True) -> dict:
+    """Second-pass VBM alignment: shift a Fermi-aligned target so VBM = 0.
+
+    Run this AFTER a material has been Fermi-aligned (E_F = 0) — e.g. on an
+    item returned by :func:`prepare_finetune_target` /
+    :func:`prepare_finetune_targets_from_directory`. It computes the VBM of
+    the graph's target Hamiltonian on a k-mesh and, for a gapped material
+    (semiconductor / insulator), subtracts the VBM from the on-site diagonal
+    so every eigenvalue shifts and the valence-band maximum lands at E = 0.
+
+    Materials WITHOUT a real gap around E_F = 0 are left at E_F = 0, since
+    "VBM" is ill-defined for them. "Gapped" means ``gap >= min_gap`` on the
+    k-mesh. The ``min_gap`` guard matters because a metal/semimetal sampled
+    on a finite grid usually shows a small *spurious* gap (the band-touching
+    k-points fall between grid points) — for bulk Sb the apparent gap only
+    shrinks from 0.24 eV (4^3) to 0.02 eV (12^3) without ever closing, so a
+    plain ``gap <= 0`` test would never flag it. A threshold cleanly
+    separates true insulators/semiconductors (gap well above `min_gap`) from
+    that sampling artifact. Denser `k_mesh` also makes the VBM itself more
+    accurate (catches an off-grid valence maximum).
+
+    The shift touches only the on-site diagonal of the self-loop edges
+    (active orbitals) — the same entries the Fermi shift acted on — so it
+    composes exactly with pass 1: the net on-site offset is
+    ``fermi_shift + vbm``.
+
+    Mutates ``item["gdata"].edge_targets`` in place and attaches
+    ``item["vbm_info"]``; returns the same ``item``.
+
+    Parameters
+    ----------
+    item      : a prepared target dict (must carry ``gdata`` with
+                ``edge_targets`` / ``node_features`` / ``edge_index`` /
+                ``edge_vectors`` / ``inv_data``).
+    k_mesh    : Monkhorst-Pack grid for the VBM search. Default (6, 6, 6).
+    min_gap   : eV. Only align if the detected gap is at least this large;
+                below it the material is treated as metallic and left at
+                E_F = 0. Default 0.1. Lower it for genuine narrow-gap
+                semiconductors (and use a denser `k_mesh`).
+    if_metal  : {"skip", "warn", "raise"} — behaviour when the material is
+                treated as metallic (gap < min_gap, or no gap at all).
+                "skip"/"warn" keep it at E_F = 0 ("warn" also emits a
+                ``RuntimeWarning``); "raise" errors.
+    """
+    if if_metal not in ("skip", "warn", "raise"):
+        raise ValueError(f"if_metal must be 'skip'|'warn'|'raise', got {if_metal!r}")
+    gdata = item["gdata"]
+    name  = item.get("name", "?")
+    edges = _band_edges_from_gdata(gdata, k_mesh=k_mesh)
+
+    gapped = ((not edges["is_metal"]) and edges["vbm"] is not None
+              and edges["gap"] is not None and edges["gap"] >= min_gap)
+    if not gapped:
+        reason = (f"gap {edges['gap']:.3f} eV < min_gap {min_gap} eV"
+                  if edges["gap"] is not None else "no gap around E_F=0")
+        msg = (f"align_target_to_vbm [{name}]: treated as metallic on the "
+               f"{tuple(k_mesh)} k-mesh ({reason}; vbm={edges['vbm']}, "
+               f"cbm={edges['cbm']}). Leaving the graph at E_F = 0.")
+        if if_metal == "raise":
+            raise RuntimeError(msg)
+        if if_metal == "warn":
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+        elif verbose:
+            print(f"  [vbm] {name}: metallic / {reason} -> kept at E_F = 0.")
+        item["vbm_info"] = {**edges, "vbm_shift": 0.0, "aligned": False}
+        return item
+
+    vbm = edges["vbm"]
+    # Subtract VBM from the on-site diagonal (active orbitals of self-loop
+    # edges) -> every eigenvalue shifts by -vbm, so the VBM (at `vbm` < 0)
+    # moves to 0. Same entries the Fermi shift modified.
+    et    = gdata.edge_targets                                  # [E, 1, norb, norb, 2]
+    _norb = int(et.shape[2])                                    # 18 legacy / 26 V4
+    is_sl = (gdata.edge_vectors.norm(dim=-1) == 0)
+    sl    = is_sl.nonzero(as_tuple=True)[0]                     # self-loop edge idx
+    atoms = gdata.edge_index[0][sl]                            # atom per self-loop
+    active = (gdata.node_features[atoms, NUM_ELEMENTS:NUM_ELEMENTS + _norb] == 1
+              ).to(et.dtype)                                    # [N_sl, norb]
+    d = torch.arange(_norb)
+    et[sl[:, None], 0, d[None, :], d[None, :], 0] -= vbm * active
+    if verbose:
+        print(f"  [vbm] {name}: gap={edges['gap']:.3f} eV, VBM was {vbm:+.4f} eV "
+              f"-> shifted to 0.")
+    item["vbm_info"] = {**edges, "vbm_shift": float(vbm), "aligned": True}
+    return item
+
+
+def prepare_finetune_targets_from_directory_vbm(
+    root_dir: str, *,
+    vbm_k_mesh: Tuple[int, int, int] = (6, 6, 6),
+    vbm_min_gap: float = 0.1,
+    vbm_if_metal: str = "warn",
+    **kwargs,
+) -> List[dict]:
+    """Directory walker with a SECOND pass that puts each gapped material's
+    VBM at E = 0.
+
+    Pass 1 (Fermi alignment) is exactly
+    :func:`prepare_finetune_targets_from_directory`: on-sites are shifted so
+    E_F = 0 (from each ``.win``'s ``fermi_energy`` unless ``fermi_shift`` is
+    passed). Pass 2 (VBM alignment) then, for every prepared graph, computes
+    the VBM of the Fermi-aligned target and — for semiconductors / insulators
+    — shifts it so VBM = 0 via :func:`align_target_to_vbm`. Metals are left at
+    E_F = 0 (so the two conventions coexist by design: gapped systems land at
+    VBM = 0, metals at E_F = 0).
+
+    All keyword arguments of
+    :func:`prepare_finetune_targets_from_directory` are accepted and
+    forwarded (``out_dir``, ``fermi_shift``, ``strict``, ``generate_embedding``,
+    ...). If ``out_dir`` is given, the VBM-aligned items are re-saved to the
+    same ``{name}_target.pt`` cache files so the cache matches what is
+    returned (pass 1 alone would leave the cache at E_F = 0).
+
+    Extra parameters
+    ----------------
+    vbm_k_mesh   : Monkhorst-Pack grid for the VBM search. Default (6, 6, 6).
+    vbm_min_gap  : eV. Minimum gap to treat a material as a
+                   semiconductor/insulator worth VBM-aligning; below it it is
+                   left at E_F = 0. Default 0.1 (rejects metals/semimetals
+                   whose finite-mesh gap is a sampling artifact).
+    vbm_if_metal : {"skip", "warn", "raise"} for materials treated as
+                   metallic. Default "warn".
+
+    Returns the same list of item dicts as the base walker, each with an
+    added ``"vbm_info"`` key.
+    """
+    items = prepare_finetune_targets_from_directory(root_dir, **kwargs)
+    out_dir = kwargs.get("out_dir")
+    print(f"\n[vbm] second pass: aligning valence-band maximum to E=0 "
+          f"(gap >= {vbm_min_gap} eV) across {len(items)} materials ...")
+    n_aligned = 0
+    for it in items:
+        align_target_to_vbm(it, k_mesh=vbm_k_mesh, min_gap=vbm_min_gap,
+                            if_metal=vbm_if_metal, verbose=True)
+        n_aligned += int(it.get("vbm_info", {}).get("aligned", False))
+        if out_dir is not None:                       # keep the .pt cache consistent
+            torch.save(it, os.path.join(out_dir, f"{it['name']}_target.pt"))
+    print(f"[vbm] VBM-aligned {n_aligned}/{len(items)} materials "
+          f"({len(items) - n_aligned} left at E_F=0 — metallic / gapless).")
     return items
 
 
@@ -1178,6 +1651,14 @@ def _losses(
         )
         return (h_mse_weight * hmse + eig_weight * eig), float(eig.item())
     elif loss_mode == "eig_only":
+        if not hasattr(gdata, "target_eigs"):
+            # A Wannier (H(R)) target has no stored DFT eigenvalues: "eigenvalues only" is then the subspace
+            # eigenvalue loss against the target H's own bands, without the H-MAE term.
+            eig = Subspace_EigLoss(
+                gdata, edge_pred_r, onsite_pred_r,
+                KVECS, NeighBrs, e_lo, e_hi, decay_sigma=decay_sigma,
+            )
+            return eig_weight * eig, float(eig.item())
         eig = Eigenvalue_Only_Loss(
             gdata, edge_pred_r, onsite_pred_r, e_lo, e_hi, decay_sigma=decay_sigma,
         )
@@ -1199,7 +1680,7 @@ def finetune_heads_multi(
     val_every: int = 5,
     loss_mode: str = "subspace",
     heads_checkpoint: Optional[str] = None,
-    h_mse_weight: float = 0.001,
+    h_mse_weight: float = 1.0,
     eig_weight: float = 1.0,
     kgrid_n: int = 4,
     grad_clip: float = 1.0,
@@ -1240,8 +1721,13 @@ def finetune_heads_multi(
     heads_checkpoint : str, optional
         Starting HeadsOnly checkpoint. Defaults to the packaged
         ``HeadsOnly_MACE.pth`` bundled with tailwater.
-    h_mse_weight, eig_weight : float
-        Per-term weights for the ``"subspace"`` loss combination.
+    h_mse_weight, eig_weight : float, default 1.0 / 1.0
+        Per-term weights for the ``"subspace"`` loss combination
+        ``h_mse_weight * H_MAE + eig_weight * eig``. Both default to 1.0
+        (equal weighting of the matrix-element MAE and the eigenvalue
+        loss); adjust either to re-balance — e.g. lower ``h_mse_weight``
+        to lean on the band (eigenvalue) fit, or raise it to pin the
+        individual matrix elements more tightly.
     kgrid_n : int, default 4
         Size of the k-mesh used in the eigenvalue loss (n × n × n
         Monkhorst-Pack sampling, same convention as
@@ -1277,9 +1763,15 @@ def finetune_heads_multi(
 
     # ---- Heads model ----
     if heads_checkpoint is None:
-        heads_checkpoint = _DEFAULT_HEADS_CHECKPOINT
+        heads_checkpoint = default_heads_checkpoint_for(train_items[0]["gdata"])
         print(f"[model] using packaged HeadsOnly checkpoint: {heads_checkpoint}")
     model = load_heads_only_checkpoint(heads_checkpoint, map_location=device).to(device)
+    _data_fam = data_family_of(train_items[0]["gdata"])
+    if getattr(model, "backbone_family", "legacy") != _data_fam:
+        print(f"[model] WARNING: init head family "
+              f"({getattr(model, 'backbone_family', 'legacy')}) != embeddings "
+              f"family ({_data_fam}); saved heads will be stamped {_data_fam}.")
+    model.backbone_family = _data_fam
     n_total = sum(p.numel() for p in model.parameters())
     print(f"[model] HeadsOnly loaded — {n_total:,} trainable params, "
           f"irreps_in = {model.irreps_in}")
@@ -1310,8 +1802,9 @@ def finetune_heads_multi(
             gdata = item["gdata"].to(device)
             try:
                 edge_pred, onsite_pred = model(gdata)
-                edge_pred_r   = edge_pred.reshape  (gdata.edge_index.shape[1], 18, 18, 2)
-                onsite_pred_r = onsite_pred.reshape(gdata.node_features.shape[0], 18, 18, 2)
+                _W = int(gdata.node_features.shape[1]) - NUM_ELEMENTS   # 18 legacy / 26 V4
+                edge_pred_r   = edge_pred.reshape  (gdata.edge_index.shape[1], _W, _W, 2)
+                onsite_pred_r = onsite_pred.reshape(gdata.node_features.shape[0], _W, _W, 2)
                 loss, eig_val = _losses(
                     gdata, edge_pred_r, onsite_pred_r,
                     e_lo, e_hi, decay_sigma, KVECS,
@@ -1358,8 +1851,9 @@ def finetune_heads_multi(
                 for v in val_items:
                     g = v["gdata"].to(device)
                     edge_pred, onsite_pred = model(g)
-                    edge_pred_r   = edge_pred.reshape  (g.edge_index.shape[1], 18, 18, 2)
-                    onsite_pred_r = onsite_pred.reshape(g.node_features.shape[0], 18, 18, 2)
+                    _W = int(g.node_features.shape[1]) - NUM_ELEMENTS   # 18 legacy / 26 V4
+                    edge_pred_r   = edge_pred.reshape  (g.edge_index.shape[1], _W, _W, 2)
+                    onsite_pred_r = onsite_pred.reshape(g.node_features.shape[0], _W, _W, 2)
                     _, eig_val = _losses(
                         g, edge_pred_r, onsite_pred_r,
                         e_lo, e_hi, decay_sigma, KVECS,
@@ -1376,6 +1870,8 @@ def finetune_heads_multi(
                     {
                         "heads_state_dict":  model.state_dict(),
                         "irreps_in":         str(model.irreps_in),
+                        "backbone_family":   getattr(model, "backbone_family", "legacy"),
+                        "head_config":       (model.head_config() if hasattr(model, "head_config") else None),
                         "energy_range":      (e_lo, e_hi),
                         "epoch":             epoch + 1,
                         "val_eig":           best_val,
@@ -1394,6 +1890,8 @@ def finetune_heads_multi(
         {
             "heads_state_dict":  model.state_dict(),
             "irreps_in":         str(model.irreps_in),
+            "backbone_family":   getattr(model, "backbone_family", "legacy"),
+                        "head_config":       (model.head_config() if hasattr(model, "head_config") else None),
             "loss_mode":         loss_mode,
             "energy_range":      (e_lo, e_hi),
             "decay_sigma":       decay_sigma,

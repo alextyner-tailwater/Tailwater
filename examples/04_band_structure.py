@@ -12,11 +12,11 @@ BandStructureResult (with raw arrays + figure) when `return_raw=True`.
 
 import numpy as np
 
-from tailwater import bulk_band_structure, tb_model
+from tailwater import bulk_band_structure
 
 
 def manual_example():
-    model = tb_model.load("outputs/wannier90_hr.hdf5")
+    model = "outputs/wannier90_hr.npz"  # sparse model read natively
 
     fig = bulk_band_structure(
         model,
@@ -33,7 +33,7 @@ def auto_example():
     from pymatgen.core import Structure
 
     structure = Structure.from_file("MyMaterial.cif")
-    model     = tb_model.load("outputs/wannier90_hr.hdf5")
+    model     = "outputs/wannier90_hr.npz"  # sparse model read natively
 
     # `auto=True` -> seekpath inspects `structure` and picks a standard
     # high-symmetry path with proper labels.

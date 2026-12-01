@@ -1,5 +1,5 @@
-Model assembly and hr-file I/O
-==============================
+Model assembly and file I/O
+===========================
 
 Helpers for building a ``tbmodels.Model`` from the API's dense head
 predictions and writing it out as HDF5 or a Wannier90-style

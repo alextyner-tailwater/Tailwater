@@ -13,7 +13,7 @@ SINGLE material, using two artifacts from one `project=True` API call:
                     learn a compact Hamiltonian for the chosen energy
                     window.
 
-Use it from another script as:
+Use it from another script as::
 
     from tailwater import subspace_projection
     subspace_projection(
@@ -30,10 +30,20 @@ Use it from another script as:
 
 Loss modes
 ----------
-With `hr_npz_path`, `loss_mode` is "eig_only": the heads are fit to the
-predicted Hamiltonian's eigenvalues that fall in the energy window. You
-can also bring your OWN eigenvalue targets (e.g. DFT band-structure
-data) for the same mode — see `subspace_utils.make_eigenvalue_only_data`.
+With `hr_npz_path`, `loss_mode` is "eig_only" and the fine-tune performs
+a genuine downfold: it (1) picks the retained-orbital subspace by band
+character (the orbitals carrying the most weight in the in-window bands),
+(2) trains the SUBSPACE-restricted H(k) — i.e. the exact model that is
+exported — to reproduce the `.npz`'s in-window eigenvalues, and (3)
+exports that same downfolded model. Training the downfolded H(k) rather
+than the full one is what makes the exported bands match: a model that
+fits the full Hamiltonian and is only sliced afterwards discards the
+hybridization with the dropped orbitals and comes out wrong.
+
+You can also bring your OWN eigenvalue targets (e.g. DFT band-structure
+data) — see `subspace_utils.make_eigenvalue_only_data`; without a fixed
+subspace the loss falls back to matching the full H(k)'s bands nearest
+the window center.
 
 Advanced: a dense target Hamiltonian may be supplied instead of the
 `.npz`, as `graph_output_path` (the API's graph_output.pt), which
@@ -46,14 +56,16 @@ total H MSE since there is no separate eigenvalue term.
 
 Outputs (written to `save_path`)
 --------------------------------
-HeadsFT_final.pth                 fine-tuned heads checkpoint + metadata
-{embedding_stem}_pred.hdf5        per-material projected tbmodels.Model
-                                  (subspace-restricted to orbitals whose
-                                  PREDICTED onsite diagonal lies inside
-                                  the energy window).
-{embedding_stem}.basis.json       per-material basis-info JSON describing
-                                  the projected subspace (orbital labels,
-                                  per-atom positions, energy window, etc.)
+::
+
+  HeadsFT_final.pth                 fine-tuned heads checkpoint + metadata
+  {embedding_stem}_pred.hdf5        per-material projected tbmodels.Model
+                                    (subspace-restricted to orbitals whose
+                                    PREDICTED onsite diagonal lies inside
+                                    the energy window).
+  {embedding_stem}.basis.json       per-material basis-info JSON describing
+                                    the projected subspace (orbital labels,
+                                    per-atom positions, energy window, etc.)
 """
 
 import os
@@ -73,7 +85,8 @@ from .subspace_utils import (
     Eigenvalue_Only_Loss,
     build_subspace_active_mask,
     write_subspace_basis_file,
-    make_eigenvalue_only_data,        # re-exported for customer convenience
+    make_eigenvalue_only_data,        # re-exported for customer convenience,
+    norb_of, orbital_flags, NUM_ELEMENTS,
 )
 from .hr_export import build_hr_model_fast, write_hr_output
 
@@ -88,6 +101,65 @@ _DEFAULT_HEADS_CHECKPOINT = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "HeadsOnly_MACE.pth",
 )
+# INV-backbone counterpart (built from the V2.0 INV checkpoint). Which default
+# applies is decided PER RUN from the embeddings' graph format — see
+# default_heads_checkpoint_for().
+_DEFAULT_HEADS_CHECKPOINT_INV = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "HeadsOnly_INV.pth",
+)
+_DEFAULT_HEADS_CHECKPOINT_V4 = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "HeadsOnly_V4.pth")
+_DEFAULT_HEADS_CHECKPOINT_V41 = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "HeadsOnly_V41.pth")
+_DEFAULT_HEADS_CHECKPOINT_V5 = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "HeadsOnly_Tailwater.pth")   # heads of the current model (identifier SANJUAN)
+
+
+def data_family_of(gdata):
+    """Backbone family implied by the graph itself::
+
+      "V5"     — current model: the graph carries the server's `backbone_family` stamp "V5" (its embeddings look like
+                 V4.1's otherwise: 26 flags + edge_feat_rev); any stamp the server sets wins;
+      "V4.1"   — 26 flags AND reversed-bond embeddings (`edge_feat_rev`);
+      "V4"     — 26 orbital-flag columns (the enlarged s,p,d,s',p' basis);
+      "INV"    — 18 flags AND distance-canonical (carries R_table, V2.0 API);
+      "legacy" — otherwise.
+
+    The width test comes FIRST: a V4 graph is also distance-canonical, so
+    checking R_table alone would mis-file it as INV and load 18-slot heads.
+    Heads are only valid against the family whose embeddings trained them,
+    and the API enforces the same stamp server-side."""
+    nf = getattr(gdata, "node_features", None)
+    if nf is None:
+        # Every graph of every family carries node_features (109 element columns
+        # + the orbital flags). An object without them is not a graph, and
+        # falling through to "legacy" would hand back legacy heads for, say,
+        # `data_family_of("V4")` or a path string — silently, and a head from
+        # the wrong backbone is wrong by tens of eV (the 0.9.7 incident), so
+        # this refuses instead of guessing.
+        raise TypeError(
+            "data_family_of() needs a graph carrying `node_features` (a PyG "
+            f"Data from the API or a fine-tune bundle), got {type(gdata).__name__}. "
+            "To pick a head by name use the HeadsOnly*/HeadsOnlyV4 classes directly.")
+    stamp = getattr(gdata, "backbone_family", None)
+    if isinstance(stamp, str) and stamp.upper() in ("V5", "V4.1", "V4"):
+        return stamp.upper()
+    if (int(nf.shape[1]) - NUM_ELEMENTS) == 26:
+        return "V4.1" if getattr(gdata, "edge_feat_rev", None) is not None else "V4"
+    return "INV" if getattr(gdata, "R_table", None) is not None else "legacy"
+
+
+def default_heads_checkpoint_for(gdata):
+    fam = data_family_of(gdata)
+    if fam == "V5":
+        return _DEFAULT_HEADS_CHECKPOINT_V5
+    if fam == "V4.1":
+        return _DEFAULT_HEADS_CHECKPOINT_V41
+    if fam == "V4":
+        return _DEFAULT_HEADS_CHECKPOINT_V4
+    return (_DEFAULT_HEADS_CHECKPOINT_INV if fam == "INV"
+            else _DEFAULT_HEADS_CHECKPOINT)
 
 
 # =====================================================
@@ -134,6 +206,76 @@ def _build_kgrid(kgrid_n: int) -> torch.Tensor:
     return torch.stack([kx, ky, kz], dim=-1).reshape(-1, 3)
 
 
+def _band_weighted_subspace(shr, node_features, e_lo, e_hi, kgrid):
+    """Choose the downfold subspace by *band character*, not onsite energy.
+
+    For each k in `kgrid`, diagonalize the TARGET H(k) (the sparse `.npz`)
+    and accumulate, per Wannier orbital, its weight in the in-window
+    eigenvectors: w[g] += sum_{n in [e_lo,e_hi]} |<g|psi_nk>|^2. Keep the
+    top `n_keep` orbitals, where `n_keep` is the largest number of
+    in-window bands over the grid — i.e. exactly enough orbitals to
+    represent the sector. Selecting by onsite energy (the old export) keeps
+    the orbitals whose *site energy* sits in the window; that misses
+    orbitals with out-of-window onsite that nonetheless carry the
+    in-window bands via hybridization (e.g. metal-d weight in an O-2p
+    valence sector), so the downfolded bands come out wrong. Band weight
+    picks the orbitals the bands actually live on.
+
+    Returns
+    -------
+    active   : BoolTensor [N, 18]     — retained-orbital mask
+    mapping  : LongTensor [N, 18]     — subspace index or -1
+    num_sub  : int                    — number of retained orbitals
+    n_keep   : int                    — max in-window band count (== target)
+    """
+    from .subspace_utils import _build_full_orbital_mapping
+
+    full_map, num_wann = _build_full_orbital_mapping(node_features)
+    w = np.zeros(num_wann)
+    n_keep = 0
+    for k in kgrid:
+        H = shr.Hk(np.asarray(k, float)).toarray()
+        H = 0.5 * (H + H.conj().T)
+        ev, vec = np.linalg.eigh(H)
+        insel = (ev >= e_lo) & (ev <= e_hi)
+        n_keep = max(n_keep, int(insel.sum()))
+        if insel.any():
+            w += (np.abs(vec[:, insel]) ** 2).sum(axis=1)
+
+    _W = norb_of(node_features)        # 18 (legacy/INV) or 26 (V4 enlarged)
+    active = torch.zeros(node_features.shape[0], _W, dtype=torch.bool)
+    if n_keep == 0:
+        mapping = torch.full((node_features.shape[0], _W), -1, dtype=torch.long)
+        return active, mapping, 0, 0
+
+    # Invert the (atom, orbital) -> global-index map, then take orbitals in
+    # descending band weight until n_keep structurally-present ones are kept.
+    g2ao = {}
+    for a in range(node_features.shape[0]):
+        for o in range(_W):
+            g = int(full_map[a, o])
+            if g >= 0:
+                g2ao[g] = (a, o)
+    structural = (orbital_flags(node_features) == 1)
+    kept = 0
+    for g in np.argsort(-w):
+        if kept >= n_keep:
+            break
+        ao = g2ao.get(int(g))
+        if ao is None:
+            continue
+        a, o = ao
+        if bool(structural[a, o]):
+            active[a, o] = True
+            kept += 1
+
+    mapping = torch.full((node_features.shape[0], _W), -1, dtype=torch.long)
+    num_sub = int(active.sum().item())
+    if num_sub > 0:
+        mapping[active] = torch.arange(num_sub)
+    return active, mapping, num_sub, n_keep
+
+
 # =====================================================
 # PUBLIC API
 # =====================================================
@@ -156,6 +298,7 @@ def subspace_projection(
     h_mse_weight: float = 0.001,
     eig_weight: float = 1.0,
     symmetrize_targets: bool = True,
+    stage1="auto",
 ) -> str:
     """Fine-tune the heads to project a single material into an energy subspace.
 
@@ -180,18 +323,23 @@ def subspace_projection(
     `num_epochs` epochs. After every epoch the mean eigenvalue loss for
     the (single) material is printed.
 
-    Outputs written to `save_path`
-    ------------------------------
+    Outputs written to `save_path`::
+
       HeadsFT_final.pth              fine-tuned heads weights + metadata
-      {stem}_pred.hdf5               projected tbmodels.Model
-                                     (SUBSPACE-restricted to orbitals
-                                     whose predicted onsite-diagonal
-                                     lies inside the energy window)
+      {stem}_pred.hdf5               projected tbmodels.Model with one band
+                                     per retained orbital. On the npz path
+                                     the retained set is chosen by band
+                                     character (weight in the in-window
+                                     bands) and is the same subspace the
+                                     loss trained on; on the dense path it
+                                     is the onsite-in-window subspace.
       {stem}.basis.json              basis-info file mapping subspace
                                      indices to (atom, spatial, spin)
                                      labels.
 
-    where `{stem}` is the basename of `embed_path` without extension.
+    where `{stem}` is the basename of `embed_path` without extension — for
+    the standard `project=True` bundle that is `embeddings`, so the file is
+    `embeddings_pred.hdf5`.
 
     Parameters
     ----------
@@ -230,6 +378,15 @@ def subspace_projection(
                          need to supply one for the standard workflow. Pass an
                          explicit path only if you're starting from a
                          custom-fine-tuned heads checkpoint.
+    stage1             : (keyword-only) the built-in long-range shift of the current model as a
+                         fixed layer after the heads (tailwater.stage1_layer):
+                         the heads are trained with H = H_heads + U in the loop,
+                         the same H the API returns for the fine-tuned head.
+                         "auto" (default) uses the lr_heads.npz next to the
+                         embeddings / target (fetch the bundle with
+                         return_long_range=true) and refuses a target that
+                         contains a non-negligible long-range shift without it;
+                         a path uses that file; False trains the heads alone.
 
     Returns
     -------
@@ -278,6 +435,17 @@ def subspace_projection(
     gdata = embed_pkg["data"]
     LM    = embed_pkg.get("LM")
     atoms = embed_pkg.get("atoms")
+    # Built-in long-range shift (current model) as a fixed layer after the heads: HeadsOnlyV4.forward adds gdata.stage1_U, so the
+    # trained, exported and served Hamiltonians are all H_heads + U.
+    from .stage1_layer import resolve_stage1
+    _U_s1 = resolve_stage1(gdata, stage1, hr_npz_path, embed_path, graph_output_path, atoms=atoms, LM=LM,
+                           payload=embed_pkg)
+
+    # Fixed downfold subspace (npz path only) — trained by the eig loss AND
+    # exported, so train == export. None on the dense path.
+    _sub_active = None
+    _sub_mapping = None
+    _num_sub = None
 
     if use_npz:
         # =====================================================
@@ -307,6 +475,18 @@ def subspace_projection(
         print(f"[data] sparse .npz target: num_wann={shr.num_wann}, "
               f"{_kv.shape[0]} k-points, {n_in} in-window target eigenvalues "
               f"(eigenvalue-only downfolding)")
+
+        # Pick the retained-orbital subspace by BAND CHARACTER (weight in the
+        # in-window eigenvectors), then train the DOWNFOLDED H(k) on exactly
+        # those orbitals (train == export). This is what makes the exported
+        # {stem}_pred.hdf5 reproduce the sector: fitting the full H(k) and
+        # slicing it afterwards gives a great loss but wrong bands.
+        _sub_active, _sub_mapping, _num_sub, _n_keep = _band_weighted_subspace(
+            shr, gdata.node_features, e_lo, e_hi, _kv.numpy(),
+        )
+        print(f"[data] downfold subspace: {_num_sub} retained orbitals "
+              f"(band-weighted; sector holds up to {_n_keep} in-window bands) "
+              f"-> exported model has {_num_sub} bands")
     else:
         # =====================================================
         # DENSE graph_output.pt TARGET  (self-distillation)
@@ -334,13 +514,20 @@ def subspace_projection(
         # subspace prediction is compared against. We populate edge_targets
         # from the API's full graph output, with onsite_pred substituted
         # into self-loop slots (same convention as build_hr_model).
-        edge_pred_full   = gout_pkg["edge_pred"  ].reshape(gdata.edge_index.shape[1],     18, 18, 2)
-        onsite_pred_full = gout_pkg["onsite_pred"].reshape(gdata.node_features.shape[0], 18, 18, 2)
+        _W = norb_of(gdata.node_features)
+        edge_pred_full   = gout_pkg["edge_pred"  ].reshape(gdata.edge_index.shape[1],     _W, _W, 2)
+        onsite_pred_full = gout_pkg["onsite_pred"].reshape(gdata.node_features.shape[0], _W, _W, 2)
 
         is_self_loop = (gdata.edge_vectors.norm(dim=-1) == 0)
         weights      = torch.sign(torch.abs(gdata.edge_vectors.norm(dim=1))).view(-1, 1, 1, 1)
         targets_inline = (weights * edge_pred_full).clone()
         targets_inline[is_self_loop] = onsite_pred_full
+        if _U_s1 is not None:
+            # graph_output is the raw head output; the served H (and the prediction, via the layer) carry U as well.
+            _eye = torch.eye(_W, dtype=targets_inline.dtype)
+            _st = targets_inline[is_self_loop]
+            _st[..., 0] = _st[..., 0] + torch.as_tensor(_U_s1, dtype=targets_inline.dtype).view(-1, 1, 1) * _eye
+            targets_inline[is_self_loop] = _st
 
         # Subspace losses expect edge_targets shape [num_edges, 1, 18, 18, 2]
         # (the leading 1 is a legacy K-axis they index with [:, 0, ...]).
@@ -362,10 +549,18 @@ def subspace_projection(
     # LOAD HEADS + SETUP OPTIMIZER
     # =====================================================
     if heads_checkpoint is None:
-        heads_checkpoint = _DEFAULT_HEADS_CHECKPOINT
+        heads_checkpoint = default_heads_checkpoint_for(gdata)
         print(f"[model] using packaged HeadsOnly checkpoint: {heads_checkpoint}")
     model = load_heads_only_checkpoint(heads_checkpoint,
                                        map_location=device).to(device)
+    # Stamp saved heads by the family of the DATA (what actually trains them),
+    # not the init checkpoint — an init/data mismatch is warned, not fatal.
+    _data_fam = data_family_of(gdata)
+    if getattr(model, "backbone_family", "legacy") != _data_fam:
+        print(f"[model] WARNING: init head family "
+              f"({getattr(model, 'backbone_family', 'legacy')}) != embeddings "
+              f"family ({_data_fam}); saved heads will be stamped {_data_fam}.")
+    model.backbone_family = _data_fam
     n_total = sum(p.numel() for p in model.parameters())
     print(f"[model] HeadsOnly loaded — {n_total:,} trainable params, "
           f"irreps_in={model.irreps_in}")
@@ -444,8 +639,9 @@ def subspace_projection(
 
         try:
             edge_pred, onsite_pred = model(gdata)
-            edge_pred   = edge_pred.reshape(gdata.edge_index.shape[1], 18, 18, 2)
-            onsite_pred = onsite_pred.reshape(gdata.node_features.shape[0], 18, 18, 2)
+            _Wp = norb_of(gdata.node_features)
+            edge_pred   = edge_pred.reshape(gdata.edge_index.shape[1], _Wp, _Wp, 2)
+            onsite_pred = onsite_pred.reshape(gdata.node_features.shape[0], _Wp, _Wp, 2)
 
             if loss_mode == "subspace":
                 hmse = Subspace_H_MSE_Loss(
@@ -460,10 +656,15 @@ def subspace_projection(
                 loss      = h_mse_weight * hmse + eig_weight * eig
                 eig_value = float(eig.item())
             elif loss_mode == "eig_only":
+                # With a fixed downfold subspace (npz path) the loss trains
+                # the DOWNFOLDED H(k) that gets exported (train == export).
+                # Without one (BYO eigenvalues) it fits the full H(k).
                 eig = Eigenvalue_Only_Loss(
                     gdata, edge_pred, onsite_pred,
                     e_lo, e_hi,
                     decay_sigma=decay_sigma,
+                    subspace_mapping=_sub_mapping,
+                    num_sub=_num_sub,
                 )
                 loss      = eig
                 eig_value = float(eig.item())
@@ -519,7 +720,10 @@ def subspace_projection(
         {
             "heads_state_dict":   model.state_dict(),
             "irreps_in":          str(model.irreps_in),
+            "backbone_family":    getattr(model, "backbone_family", "legacy"),
+            "head_config":        (model.head_config() if hasattr(model, "head_config") else None),
             "loss_mode":          loss_mode,
+            "trained_with_stage1": _U_s1 is not None,   # serve with the built-in long-range shift on (the default)
             "energy_range":       (e_lo, e_hi),
             "decay_sigma":        decay_sigma,
             "start_lr":           start_lr,
@@ -538,21 +742,25 @@ def subspace_projection(
     model.eval()
     with torch.no_grad():
         edge_pred, onsite_pred = model(gdata)
-    edge_pred_r   = edge_pred.reshape(gdata.edge_index.shape[1], 18, 18, 2)
-    onsite_pred_r = onsite_pred.reshape(gdata.node_features.shape[0], 18, 18, 2)
+    _We = norb_of(gdata.node_features)
+    edge_pred_r   = edge_pred.reshape(gdata.edge_index.shape[1], _We, _We, 2)
+    onsite_pred_r = onsite_pred.reshape(gdata.node_features.shape[0], _We, _We, 2)
 
-    # Subspace mask: orbitals whose predicted onsite diagonal lies in
-    # [e_lo, e_hi]. Combined with the structural orbital-active flags
-    # already in node_features[:, 109:127].
-    active = build_subspace_active_mask(
-        gdata.node_features, onsite_pred_r, e_lo, e_hi,
-    )
+    # Subspace mask. On the npz path this is the SAME band-weighted mask the
+    # eig loss trained on (train == export) — the whole point of the fix. On
+    # the dense path it falls back to the onsite-window mask.
+    if _sub_active is not None:
+        active = _sub_active.to(gdata.node_features.device)
+    else:
+        active = build_subspace_active_mask(
+            gdata.node_features, onsite_pred_r, e_lo, e_hi,
+        )
 
     # Stamp the subspace mask into a clone of gdata.node_features so
     # build_hr_model_fast restricts the TB model to subspace orbitals.
     gdata_sub = gdata.clone()
     gdata_sub.node_features = gdata.node_features.clone()
-    gdata_sub.node_features[:, 109:127] = active.float()
+    gdata_sub.node_features[:, NUM_ELEMENTS:NUM_ELEMENTS + _We] = active.float()
 
     hr_model = build_hr_model_fast(
         edge_pred   = edge_pred_r,

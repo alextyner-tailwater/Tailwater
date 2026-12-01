@@ -1,101 +1,74 @@
 Installation
 ============
 
-Core install
-------------
+Tailwater runs on Python 3.9 to 3.12 on macOS, Linux and Windows.
+
+Install the package
+-------------------
 
 .. code-block:: bash
 
-    pip install tailwater
+   pip install tailwater
 
-The base install pulls in everything needed for the three workflow
-layers — HTTP client, subspace projection, and post-processing —
-including the heavy ML stack (``torch``, ``torch-geometric``,
-``e3nn``, ``tbmodels``) and the structural plumbing (``pymatgen``,
-``scipy``, ``matplotlib``, ``tqdm``, ``h5py``).
+This installs everything you need to request Hamiltonians and to compute band structures, densities of states,
+Fermi surfaces, effective masses, surface spectra, supercells and the long-range correction.
 
-Optional extras
----------------
+We recommend a fresh virtual environment (``python -m venv``) or conda environment, so Tailwater's dependencies do
+not clash with other scientific software you use.
 
-A few small features depend on extra packages that aren't pulled in
-by default. Install with the bracket syntax:
+Optional features
+-----------------
 
-.. code-block:: bash
-
-    pip install "tailwater[scatter]"     # torch-scatter, only if missing
-    pip install "tailwater[seekpath]"    # auto k-path for bulk_band_structure
-    pip install "tailwater[dev]"         # pytest, ruff, build, twine
+Some features rely on larger scientific packages. Install them only if you need them:
 
 .. list-table::
-   :widths: 20 30 50
    :header-rows: 1
+   :widths: 32 68
 
-   * - Extra
+   * - Install command
      - Adds
-     - When you need it
-   * - ``scatter``
-     - ``torch-scatter>=2``
-     - Your torch / torch-geometric install doesn't already ship
-       ``torch_scatter`` and you hit an ``ImportError`` during
-       fine-tuning.
-   * - ``seekpath``
-     - ``seekpath>=2``
-     - You want ``bulk_band_structure(..., auto=True, structure=...)``
-       to auto-derive the high-symmetry k-path.
-   * - ``dev``
-     - ``pytest``, ``ruff``, ``build``, ``twine``
-     - You're working on ``tailwater`` itself.
+   * - ``pip install "tailwater[wb]"``
+     - Transport and optics with WannierBerri: conductivity, Hall and spin-Hall response, optical conductivity,
+       the high-frequency dielectric constant.
+   * - ``pip install "tailwater[phonons]"``
+     - Phonons, electron–phonon coupling and Born effective charges (phonopy and spglib).
+   * - ``pip install "tailwater[mace]"``
+     - Machine-learned interatomic potentials (MACE) for phonons and relaxation. Any ASE calculator also works.
+   * - ``pip install "tailwater[negf]"``
+     - Kwant, for quantum transport through devices. Kwant installs more easily from conda-forge (below).
+   * - ``pip install "tailwater[seekpath]"``
+     - Automatic high-symmetry k-paths for the classic ``BandStructure`` calculator.
+   * - ``pip install "tailwater[all]"``
+     - WannierBerri, phonopy and seekpath together. MACE and Kwant are installed separately.
 
-Tight-binding-library converters (separate packages)
-----------------------------------------------------
-
-The converters to other tight-binding libraries — ``to_pb`` /
-``tb_model.load(...).to_pb()`` (and ``subspace_projection``, which writes
-a projected HDF5 via pybinding), ``to_pythtb``, and ``to_kwant`` — each
-need their target package. They are imported lazily, so the base install
-stays light; install the one(s) you need:
+Some libraries are best installed on their own:
 
 .. code-block:: bash
 
-    pip install pybinding-dev              # pybinding  (not a tailwater extra)
-    pip install pythtb                     # PythTB
-    conda install -c conda-forge kwant     # Kwant
+   conda install -c conda-forge kwant    # quantum transport and Kwant export
+   pip install pythtb                    # PythTB export
+   pip install pybinding-dev             # pybinding export
 
-``as_tbmodels`` / ``to_hr_dat`` / ``to_hdf5`` need only ``tbmodels``,
-which is a core dependency (installed automatically). Calling a converter
-without its package installed raises a clear ``ImportError`` pointing back
-here.
+Fine-tuning and subspace projection use PyTorch, which is installed with the package. If ``torch_scatter`` fails to
+import on your platform, install ``pip install "tailwater[scatter]"``.
 
-Supported Python
-----------------
-
-Python 3.9 – 3.12. The package is pure Python; all heavy compute is
-delegated to the dependencies.
-
-Verifying the install
----------------------
+Check the installation
+----------------------
 
 .. code-block:: python
 
-    import tailwater
-    print(tailwater.__version__)
+   import tailwater as tw
+   print(tw.__version__)
+   print([m.display for m in tw.list_models()])
 
-    from tailwater import tw_api_call, subspace_projection, BulkDOS
-    print(tw_api_call.__doc__.splitlines()[0])
+You should see the version number and the list of available models. Next, set up your account: :doc:`account`.
 
+Upgrading
+---------
 
-Getting API access
-------------------
+.. code-block:: bash
 
-By default, ``tw_api_call(...)`` talks to the hosted Tailwater API at
-**https://api.tailwater.io** — no configuration required beyond a username
-and password issued by the Tailwater team. Authentication is HTTP Basic;
-every successful inference call decrements your credit balance by one.
+   pip install --upgrade tailwater
 
-To request an account, email the Tailwater team. To check your balance
-without spending a credit:
-
-.. code-block:: python
-
-    from tailwater import remaining_credits
-    print(remaining_credits("user", "pw"))     # -> int
+Your saved credentials and cached Hamiltonians are kept when you upgrade. The :doc:`changelog` lists what changed
+in each release.
