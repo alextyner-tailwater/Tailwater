@@ -128,13 +128,18 @@ def plot_bands(results: Sequence[BandsResult], ax=None, emin=-6.0, emax=6.0, fat
 
 def band_structure(hr, path="auto", structure=None, project=None, atoms: Optional[Sequence[int]] = None,
                    density: float = 40.0, near_fermi: Optional[bool] = None, n_bands: int = NEAR_FERMI_BANDS,
-                   device: str = "cpu", label: str = "Tailwater", vacuum_axes=None, folder=None) -> BandsResult:
+                   device: str = "cpu", label: str = "Tailwater", vacuum_axes=None, folder=None,
+                   density_scale: Optional[float] = None) -> BandsResult:
     """Band structure along a k-path.
 
     path : "auto" (seekpath on ``structure``, in the input cell's frame; slabs keep in-plane segments),
         a node list ``[{label, k, jump}]`` / ``[(label, k)]``, or an explicit (N, 3) array of fractional k.
     project : None, "element", "shell", "element_shell", "atom", "atoms" (with ``atoms=[...]``) or a dict of
         custom orbital groups — returns fat-band weights.
+    density : k-points per 1/Angstrom of path
+        (default 40).
+    density_scale : the desktop app's "density" setting instead: a multiplier on 40 / 20 / 8 points per 1/Angstrom
+        (up to 500 / 3000 / more orbitals), total clipped to 60-1500 points. Overrides ``density``.
     near_fermi : compute only the ``n_bands`` states nearest E = 0 by shift-invert (default: automatically above
         3000 orbitals). Projections need dense eigenvectors (up to 2000 orbitals).
     """
@@ -144,6 +149,15 @@ def band_structure(hr, path="auto", structure=None, project=None, atoms: Optiona
                                                 np.asarray(_cell_of(structure), float))
     if cell is None:
         raise ValueError("Need the cell: the Hamiltonian carries none, pass structure=.")
+    if density_scale is not None and not (isinstance(path, np.ndarray) and path.ndim == 2):
+        nodes0 = kpath(structure, vacuum_axes_=vacuum_axes) if isinstance(path, str) and structure is not None \
+            else (None if isinstance(path, str) else list(path))
+        if nodes0 is not None:
+            L = float(kpath_points(nodes0, cell, 40.0)[1][-1])
+            nw0 = hr.num_wann
+            per = 40.0 if nw0 <= 500 else (20.0 if nw0 <= DENSE_BANDS_MAX else 8.0)
+            if L > 0:
+                density = float(np.clip(L * per * float(density_scale), 60, 1500)) / L
     if isinstance(path, str):
         if path != "auto":
             raise ValueError("path must be 'auto', a node list or an (N, 3) array")

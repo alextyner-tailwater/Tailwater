@@ -25,7 +25,8 @@ from . import _dft_inputs as DI
 from .structure import to_pymatgen
 
 __all__ = ["wannier_recipe", "write_wannier_inputs", "write_eigenvalue_inputs", "read_eigenvalues", "find_output",
-           "align", "kgrid_for", "eigenvalue_targets", "anchor_indices", "finetune_on_dft", "structure_files"]
+           "align", "kgrid_for", "eigenvalue_targets", "anchor_indices", "finetune_on_dft", "structure_files",
+           "test_head", "HeldOutResult"]
 
 wannier_recipe = DI.wannier_recipe
 find_output = DE.find_output
@@ -258,3 +259,246 @@ def finetune_on_dft(train_dir, client=None, val_dir=None, out_dir="finetune_dft"
                                 kgrid_n=int(kgrid_n))
     best = out / "HeadsFT_multi_best.pth"
     return str(best if best.exists() else ckpt)
+
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Held-out test of a fine-tuned head (the desktop app's "Test on held-out set")
+# ---------------------------------------------------------------------------------------------------------------------
+from dataclasses import dataclass, field
+
+
+@dataclass
+class HeldOutResult:
+    """Result of :func:`test_head`: one entry per held-out material in ``materials`` (``name``, ``mae`` in eV and,
+    when available, ``mae_raw`` without the head) and the set means ``mean_mae`` / ``mean_mae_raw``.
+
+    For ``target="wannier"`` each material also has the band path (``k_dist``, ``k_node``, ``labels``) and the bands
+    ``ref`` (reference H(R), on E - E_F) and ``tw`` (Tailwater with the head) as (nk, nbands) arrays. For
+    ``target="eigenvalues"`` it has the matched pairs ``dft`` and ``tw`` (and ``raw``) as flat arrays."""
+    target: str
+    head: str
+    window: tuple
+    materials: List[dict] = field(default_factory=list)
+    mean_mae: float = float("nan")
+    mean_mae_raw: Optional[float] = None
+    out_dir: Optional[str] = None
+
+    def summary(self) -> str:
+        lines = [f"Held-out set ({self.target}): {len(self.materials)} materials, window "
+                 f"[{self.window[0]:+.1f}, {self.window[1]:+.1f}] eV, mean MAE {self.mean_mae * 1000:.1f} meV"
+                 + (f" (without the head {self.mean_mae_raw * 1000:.1f} meV)" if self.mean_mae_raw is not None else "")]
+        for m in self.materials:
+            lines.append(f"  {m['name']:24s} {m['mae'] * 1000:7.1f} meV"
+                         + (f"   without head {m['mae_raw'] * 1000:7.1f} meV" if m.get("mae_raw") is not None else ""))
+        return "\n".join(lines)
+
+    def plot(self, name=None, ax=None):
+        """Bands overlay (``target="wannier"``) or Tailwater-vs-DFT parity (``target="eigenvalues"``) for one
+        material (default: the first)."""
+        import matplotlib.pyplot as plt
+        m = self.materials[0] if name is None else next(x for x in self.materials if x["name"] == name)
+        if ax is None:
+            _, ax = plt.subplots(figsize=(6, 4.5))
+        lo, hi = self.window
+        if self.target == "wannier":
+            for b in range(m["ref"].shape[1]):
+                ax.plot(m["k_dist"], m["ref"][:, b], color="0.2", lw=1.4, label="reference" if b == 0 else None)
+            for b in range(m["tw"].shape[1]):
+                ax.plot(m["k_dist"], m["tw"][:, b], color="tab:red", lw=1.0, ls="--",
+                        label="Tailwater + head" if b == 0 else None)
+            for x in m["k_node"]:
+                ax.axvline(x, color="0.8", lw=0.6)
+            ax.set_xticks(m["k_node"])
+            ax.set_xticklabels(m["labels"])
+            ax.set_xlim(m["k_dist"][0], m["k_dist"][-1])
+            ax.set_ylim(lo - 0.5, hi + 0.5)
+            ax.set_ylabel("E − E_F (eV)")
+        else:
+            if m.get("raw") is not None:
+                ax.plot(m["dft"], m["raw"], ".", ms=2, color="0.6", label=f"without head ({m['mae_raw'] * 1000:.0f} meV)")
+            ax.plot(m["dft"], m["tw"], ".", ms=2, color="tab:red", label=f"with head ({m['mae'] * 1000:.0f} meV)")
+            ax.plot([lo, hi], [lo, hi], color="0.3", lw=0.8)
+            ax.set_xlabel("DFT (eV)")
+            ax.set_ylabel("Tailwater (eV)")
+        ax.axhspan(lo, hi, color="0.95", zorder=-1) if self.target == "wannier" else None
+        ax.set_title(f"{m['name']}: MAE {m['mae'] * 1000:.1f} meV")
+        ax.legend(fontsize=8, loc="upper right")
+        return ax
+
+    def as_dict(self) -> dict:
+        def j(v):
+            return np.round(v, 5).tolist() if isinstance(v, np.ndarray) else v
+        return dict(target=self.target, head=self.head, window=list(self.window), mean_mae=self.mean_mae,
+                    mean_mae_raw=self.mean_mae_raw, out_dir=self.out_dir,
+                    materials=[{k: j(v) for k, v in m.items()} for m in self.materials])
+
+
+def _bands_on_path(hr, k_vec, elo, ehi, ref=0.0):
+    """Eigenvalues (nk, nbands) along the path on E - ref, keeping the bands that come near [elo, ehi]."""
+    from .bands import DENSE_BANDS_MAX, NEAR_FERMI_BANDS
+    nw = int(hr.num_wann)
+    if nw > DENSE_BANDS_MAX:
+        E = np.array([np.sort(hr.eigsh_near_fermi(np.asarray(k, float), e_fermi=ref, num=min(nw, NEAR_FERMI_BANDS)))
+                      for k in k_vec]) - ref
+    else:
+        E = np.array([np.linalg.eigvalsh(hr.Hk(np.asarray(k, float)).toarray()) for k in k_vec]) - ref
+    inwin = (E.min(0) <= ehi + 1.0) & (E.max(0) >= elo - 1.0)
+    return E[:, inwin] if inwin.any() else E
+
+
+def _band_overlap_mae(e_ref, e_tw, elo, ehi):
+    """Mean |ΔE| between reference and model bands inside [elo, ehi], matched by energy order per k-point."""
+    diffs = []
+    for kr, kt in zip(e_ref, e_tw):
+        r = np.sort(kr[(kr >= elo) & (kr <= ehi)])
+        t = np.sort(kt[(kt >= elo) & (kt <= ehi)])
+        n = min(len(r), len(t))
+        if n:
+            diffs.append(float(np.abs(r[:n] - t[:n]).mean()))
+    return float(np.mean(diffs)) if diffs else float("nan")
+
+
+def _reference_hr(d: Path):
+    """Reference H(R) and .win of a held-out material folder: *_hr.dat (+ .win), *.npz or *.hdf5."""
+    import glob
+    from .hr import as_hr
+    win = next((q for q in [str(d / "wannier90.win")] + sorted(glob.glob(str(d / "*.win"))) if Path(q).exists()), None)
+    dat = sorted(glob.glob(str(d / "*_hr.dat"))) or sorted(glob.glob(str(d / "*hr.dat")))
+    npz = sorted(glob.glob(str(d / "*_hr.npz"))) or sorted(glob.glob(str(d / "*.npz")))
+    hdf = sorted(glob.glob(str(d / "*_hr.hdf5"))) or sorted(glob.glob(str(d / "*_hr.h5")))
+    if dat:
+        import tbmodels
+        return as_hr(tbmodels.Model.from_wannier_files(hr_file=dat[0], win_file=win)), win
+    if npz:
+        return as_hr(npz[0]), win
+    if hdf:
+        return as_hr(hdf[0]), win
+    return None, win
+
+
+def test_head(test_dir, head, client=None, e_lo: float = -3.0, e_hi: float = 3.0, target: str = "wannier",
+              out_dir=None, compare_raw: Optional[bool] = None, log=print) -> HeldOutResult:
+    """Test a fine-tuned head on held-out materials, as the desktop app's "Test on held-out set".
+
+    target="wannier" : ``test_dir`` holds one folder per material with a ``.win`` and a reference H(R)
+        (``*_hr.dat``, ``*.npz`` or ``*.hdf5``). Each structure (from the .win) goes through the service with the
+        head; bands along the seekpath path are compared with the reference (shifted to E - E_F, E_F from the .win)
+        inside [e_lo, e_hi]. ``compare_raw`` (default False) also scores the model without the head.
+    target="eigenvalues" : ``test_dir`` holds one DFT run per folder (vasprun.xml, pw.x XML or EIGENVAL, with
+        spin-orbit coupling). Model eigenvalues at the DFT k-points are matched to DFT as in training (anchored at
+        the gap) and compared inside [e_lo, e_hi]. ``compare_raw`` (default True) also scores the model without
+        the head, which the matching needs anyway.
+
+    ``head`` is the fine-tuned heads checkpoint (``.pth``); each structure costs one credit per Hamiltonian (cached
+    ones are free). Per-material band CSVs go to ``out_dir`` when given. Returns a :class:`HeldOutResult`
+    (``.summary()``, ``.plot(name)``, ``.materials``)."""
+    from .api import Client
+    from .multi_finetune import parse_win_fermi_energy, structure_from_win
+    log = log or (lambda *_: None)
+    client = client or Client()
+    head = str(Path(head).expanduser())
+    if not Path(head).is_file():
+        raise FileNotFoundError(f"No heads checkpoint at {head}")
+    root = Path(test_dir).expanduser()
+    elo, ehi = float(e_lo), float(e_hi)
+    out = Path(out_dir).expanduser() if out_dir else None
+    if out:
+        out.mkdir(parents=True, exist_ok=True)
+    if target not in ("wannier", "eigenvalues"):
+        raise ValueError("target must be 'wannier' or 'eigenvalues'")
+    res = HeldOutResult(target=target, head=head, window=(elo, ehi), out_dir=str(out) if out else None)
+    maes, base = [], []
+
+    if target == "eigenvalues":
+        subs = _material_folders(root) if root.is_dir() else []
+        if not subs:
+            raise ValueError("No DFT outputs in the held-out folder (vasprun.xml / pw.x XML / EIGENVAL per material).")
+        raw_too = True if compare_raw is None else bool(compare_raw)
+        for sd in subs:
+            try:
+                r = DE.read_folder(sd)
+            except Exception as e:
+                log(f"  [skip] {sd.name}: {e}")
+                continue
+            if r["spin"] != "noncollinear":
+                log(f"  [skip] {sd.name}: no spin-orbit coupling in this {r['code']} run; Tailwater models include it")
+                continue
+            st = r["structure"]
+            hrs = {"head": client.compute(st, head=head)}
+            if raw_too:
+                hrs["raw"] = client.compute(st)
+            Es = {t: np.array([np.linalg.eigvalsh(h.Hk(k).toarray()) for k in r["kfrac"]]) for t, h in hrs.items()}
+            Eref = Es.get("raw", Es["head"])
+            idx = anchor_indices(r, Eref, elo, ehi, None)
+
+            def match(Em):
+                dft, mod = [], []
+                for k in range(len(Em)):
+                    t = np.sort(r["eigs"][k][(r["eigs"][k] >= elo) & (r["eigs"][k] <= ehi)])
+                    mi = np.asarray(idx[k][:len(t)])
+                    ok = (mi >= 0) & (mi < Em.shape[1])
+                    dft.append(t[ok]); mod.append(Em[k][mi[ok]])
+                dft, mod = np.concatenate(dft), np.concatenate(mod)
+                return dft, mod, float(np.abs(dft - mod).mean()) if len(dft) else float("nan")
+
+            dft, tw, mae = match(Es["head"])
+            m = dict(name=sd.name, formula=st.composition.reduced_formula, mae=mae, dft=dft, tw=tw,
+                     reference=r["reference"], nk=r["nk"], mae_raw=None, raw=None)
+            if "raw" in Es:
+                _, rw, mae_r = match(Es["raw"])
+                m.update(mae_raw=mae_r, raw=rw)
+                base.append(mae_r)
+            maes.append(mae)
+            res.materials.append(m)
+            log(f"  {sd.name}: eigenvalue MAE in [{elo:+.1f},{ehi:+.1f}] eV {mae * 1000:.1f} meV"
+                + (f" (without the head {m['mae_raw'] * 1000:.1f} meV)" if m["mae_raw"] is not None else ""))
+    else:
+        from .wannier_wizard import _reciprocal_lattice, _seekpath_auto_path, generate_k_path
+        subs = [x for x in sorted(root.iterdir()) if x.is_dir()] if root.is_dir() else []
+        folders = [x for x in subs if any(x.glob("*.win"))] or ([root] if any(root.glob("*.win")) else [])
+        if not folders:
+            raise ValueError("No held-out material folders (each needs a .win and a wannier90 H(R): "
+                             "_hr.dat / .npz / .hdf5).")
+        for i, d in enumerate(folders):
+            ref_hr, win = _reference_hr(d)
+            if ref_hr is None or win is None:
+                log(f"  {d.name}: no .win + H(R), skipped")
+                continue
+            st = structure_from_win(win)
+            ef = parse_win_fermi_energy(win) or 0.0
+            log(f"[{i + 1}/{len(folders)}] {d.name}: {len(st)} atoms, reference E_F {ef:.3f} eV")
+            kp, labels, breaks = _seekpath_auto_path(st, symprec=1e-3)
+            rec = _reciprocal_lattice(np.asarray(st.lattice.matrix))
+            lengths = [0.0 if (j + 1) in breaks else float(np.linalg.norm((kp[j + 1] - kp[j]) @ rec))
+                       for j in range(len(kp) - 1)]
+            n_path = int(np.clip(sum(lengths) * 25.0, 60, 400))
+            k_vec, k_dist, k_node, _sb = generate_k_path(kp, n_path, rec_vecs=rec, breaks=breaks)
+            e_ref = _bands_on_path(ref_hr, k_vec, elo - 1.0, ehi + 1.0, ref=ef)       # reference -> E - E_F
+            e_tw = _bands_on_path(client.compute(st, head=head), k_vec, elo - 1.0, ehi + 1.0)   # already E - E_F
+            mae = _band_overlap_mae(e_ref, e_tw, elo, ehi)
+            m = dict(name=d.name, mae=mae, mae_raw=None, ef_ref=ef, k_dist=np.asarray(k_dist),
+                     k_node=np.asarray(k_node), labels=list(labels), ref=e_ref, tw=e_tw)
+            if compare_raw:
+                m["mae_raw"] = _band_overlap_mae(e_ref, _bands_on_path(client.compute(st), k_vec, elo - 1.0,
+                                                                       ehi + 1.0), elo, ehi)
+                base.append(m["mae_raw"])
+            maes.append(mae)
+            res.materials.append(m)
+            if out:
+                with open(out / f"{d.name}_bands.csv", "w", newline="") as fh:
+                    w = csv.writer(fh)
+                    w.writerow(["k_dist"] + [f"ref_{b}" for b in range(e_ref.shape[1])]
+                               + [f"tw_{b}" for b in range(e_tw.shape[1])])
+                    for row in np.column_stack([k_dist, e_ref, e_tw]):
+                        w.writerow([f"{x:.6f}" for x in row])
+            log(f"  near-E_F band MAE [{elo:+.1f},{ehi:+.1f}] eV: {mae * 1000:.1f} meV"
+                + (f" (without the head {m['mae_raw'] * 1000:.1f} meV)" if m["mae_raw"] is not None else ""))
+    if not res.materials:
+        raise ValueError("No held-out material could be tested.")
+    res.mean_mae = float(np.mean(maes))
+    res.mean_mae_raw = float(np.mean(base)) if base else None
+    log(res.summary().splitlines()[0])
+    if out:
+        (out / "heldout.json").write_text(json.dumps(res.as_dict(), indent=1, default=float))
+    return res

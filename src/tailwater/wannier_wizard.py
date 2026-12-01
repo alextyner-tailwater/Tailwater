@@ -1927,6 +1927,8 @@ class SurfaceSpectralDensity:
     `surface` is a 3x3 integer matrix passed to `_reorient_model`. Use
     `np.eye(3)` to leave the unit cell unchanged. `LZ` is the slab
     thickness in unit-cell layers along the (post-reorient) z-axis.
+    `energies` is ``(emin, emax)`` or an energy grid (e.g. ``np.linspace(-2, 2, 101)``); a grid's
+    range is used for the reconstruction and the result is returned on that grid.
     """
 
     def __init__(
@@ -1987,7 +1989,13 @@ class SurfaceSpectralDensity:
         self.k_node     = k_node
         self.node_index = node_index
         self.k_labels   = k_labels
-        self.energies   = tuple(float(x) for x in energies)
+        # Accept (emin, emax) or a full grid like the GF path's np.linspace(...): a grid
+        # used to be read as its first two points only (e.g. -2..-1.96 eV).
+        _E = np.asarray(energies, dtype=float).ravel()
+        if _E.size < 2:
+            raise ValueError("energies must be (emin, emax) or an energy grid")
+        self._E_user    = np.sort(_E) if _E.size > 2 else None
+        self.energies   = (float(_E.min()), float(_E.max())) if _E.size > 2 else (float(_E[0]), float(_E[1]))
         self.N_path     = N_path
         self.NC         = NC
         self.NV         = NV
@@ -2062,6 +2070,8 @@ class SurfaceSpectralDensity:
                     mu, a_norm, E_range=self.energies, NC=self.NC,
                     device=self.device, center=centre,
                 )
+                if self._E_user is not None:
+                    rho = np.interp(self._E_user, np.asarray(E_grid), np.asarray(rho))
                 out.append(rho)
 
         Results_top = np.nan_to_num(np.array(Results_top), nan=0.0)
@@ -2072,7 +2082,7 @@ class SurfaceSpectralDensity:
 
         return SurfaceSpectralDensityResult(
             k_vec=self.k_vec, k_dist=self.k_dist, k_node=self.k_node,
-            energies=E_grid,
+            energies=self._E_user if self._E_user is not None else E_grid,
             dos_top=Results_top, dos_bottom=Results_bot,
             figure_top=figure_top, figure_bottom=figure_bottom,
         )

@@ -251,6 +251,8 @@ def orbital_groups(hr_or_basis, by="element", atoms: Optional[Sequence[int]] = N
 
     "atom" gives one group per atom; "atoms" splits into the atoms listed in ``atoms`` and the rest. A dict
     ``{label: [orbital indices]}`` passed as ``by`` is returned as-is (custom groups)."""
+    if isinstance(by, dict) and "by" in by:                 # the desktop app's {"by": ..., "atoms": [...]}
+        by, atoms = by["by"], by.get("atoms", atoms)
     if isinstance(by, dict):
         return [(str(k), [int(i) for i in v]) for k, v in by.items()]
     basis = hr_or_basis if isinstance(hr_or_basis, list) else basis_of(hr_or_basis, structure, folder)

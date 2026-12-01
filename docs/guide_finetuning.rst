@@ -102,7 +102,25 @@ Each sub-folder holds one material: its ``.win`` file and its Hamiltonian (``_hr
 material, cached). Keep a few materials aside as ``val_targets`` to check that the fit carries over to structures it
 has not seen.
 
-Step 4: use the fine-tuned model
+Step 4: test on held-out materials
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Before using the head, check it on materials it was not trained on, laid out like the training folder. This is the
+desktop app's *Test on held-out set*:
+
+.. code-block:: python
+
+   res = dft.test_head("dft_wannier_test/", head, client, e_lo=-3, e_hi=3, compare_raw=True, out_dir="heldout")
+   print(res.summary())                     # MAE per material and for the set, with and without the head
+   res.plot("Al").figure.savefig("Al_heldout.png")
+
+With ``target="wannier"`` (the default) each material's bands along the standard k-path are compared with its
+reference Hamiltonian, referenced to the Fermi level in the ``.win`` file. With ``target="eigenvalues"`` the folder
+holds DFT runs, and the model's eigenvalues at the DFT k-points are compared with DFT, matched as in training. The MAE
+is taken over the energy window ``e_lo``–``e_hi``. Each structure costs one credit with the head, and one more
+without it when ``compare_raw`` is on (the default for eigenvalues).
+
+Step 5: use the fine-tuned model
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: python
