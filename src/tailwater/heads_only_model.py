@@ -268,7 +268,8 @@ class HeadsOnly(torch.nn.Module):
 # CHECKPOINT HELPERS
 # =====================================================
 
-def save_heads_only_checkpoint(full_state_dict, irreps_in_str, save_path):
+def save_heads_only_checkpoint(full_state_dict, irreps_in_str, save_path,
+                               backbone_family="legacy"):
     """Build a HeadsOnly-only checkpoint by stripping backbone weights.
 
     Args
@@ -295,6 +296,9 @@ def save_heads_only_checkpoint(full_state_dict, irreps_in_str, save_path):
     torch.save({
         "heads_state_dict": cleaned,
         "irreps_in":        irreps_in_str,
+        # Heads are only valid against the backbone family whose embeddings
+        # trained them ("legacy" or "INV") — the API rejects mismatches.
+        "backbone_family":  backbone_family,
     }, save_path)
     return cleaned
 
@@ -306,7 +310,41 @@ def load_heads_only_checkpoint(path, map_location=None):
     """
     ckpt = torch.load(path, map_location=map_location)
     irreps_in = ckpt["irreps_in"]
+    fam = str(ckpt.get("backbone_family", "legacy"))
+    wann_dim = int(ckpt.get("wann_dim", 0) or 0)
+    # V4 (26-slot enlarged basis) heads have a different internal structure
+    # (lin2 + lin2_ext, C_mat_legacy + C_mat_new, U_T_blk). Dispatch on the
+    # stamp; without this a V4 checkpoint would load into the 18-slot class
+    # with every V4 tensor silently reported as "unexpected" and dropped.
+    if fam.upper() in ("V4", "V4.1", "V5") or wann_dim == 26:
+        from .heads_only_v4 import HeadsOnlyV4
+        sd = ckpt["heads_state_dict"]
+        hc = dict(ckpt.get("head_config") or {})
+        axis = bool(hc.get("axis_fixed", any(k.endswith(".Pi_axis") for k in sd)))
+        model = HeadsOnlyV4(irreps_in=irreps_in, parity_fixed=bool(hc.get("parity_fixed", False)), axis_fixed=axis,
+                            s2_onsite=hc.get("s2_onsite"), backbone=hc.get("backbone"))
+        model.backbone_family = fam.upper() if fam.upper() in ("V4.1", "V5") else "V4"
+        missing, unexpected = model.load_state_dict(ckpt["heads_state_dict"],
+                                                    strict=False)
+        if unexpected:
+            print(f"[HeadsOnlyV4] unexpected keys in checkpoint: {unexpected}")
+        # The C matrices are NOT safely regenerable: a served checkpoint's
+        # C_mat_legacy is its own padded basis and its lin2 was trained against
+        # it. Warn loudly if they're absent rather than silently using locally
+        # rebuilt ones.
+        _cm = [k for k in missing if "C_mat_" in k or "U_T_blk" in k]
+        if _cm:
+            print(f"[HeadsOnlyV4] WARNING: checkpoint omits basis buffers "
+                  f"{_cm} — using locally rebuilt ones. If this head was "
+                  f"trained against a different basis its predictions will be "
+                  f"wrong; re-export the head with its buffers.")
+        if ckpt.get("warmstart"):
+            print("[HeadsOnlyV4] NOTE: warmstart head — the s'/p' sector is "
+                  "all zeros (exact 18-slot clone), not a trained V4 head.")
+        return model
     model = HeadsOnly(irreps_in=irreps_in)
+    # carry the family so fine-tune loops can propagate it into saved heads
+    model.backbone_family = fam
     missing, unexpected = model.load_state_dict(ckpt["heads_state_dict"],
                                                 strict=False)
     if len(unexpected) > 0:

@@ -59,10 +59,43 @@ NeighBrs = np.array([
 # applied to the natural e3nn (py, pz, px) and (dxy, dyz, dz2, dxz,
 # dx2-y2) orderings inside _build_18x18_basis.
 SPATIAL_BASIS_LABELS = [
-    "s", "pz", "px", "py",
-    "dz2", "dxz", "dyz", "dx2-y2", "dxy",
+    # 18-slot (legacy/INV) basis: s, p, d — the exact PREFIX of the V4 basis.
+    "s", "p_z", "p_x", "p_y",
+    "d_z2", "d_xz", "d_yz", "d_x2-y2", "d_xy",
+    # V4 enlarged basis only: the added valence s'/p' shells (slots 18-25
+    # spinful == spatial indices 9-12).
+    "s'", "p'_z", "p'_x", "p'_y",
 ]
-SPIN_BASIS_LABELS = ["up", "down"]
+SPIN_BASIS_LABELS = ["up", "dn"]
+
+# Per-atom spinful basis widths this module understands. 18 = legacy/INV
+# (s,p,d); 26 = V4 (s,p,d,s',p'). Anything else is a bug, not a new basis.
+SUPPORTED_BASIS_SIZES = (18, 26)
+NUM_ELEMENTS = 109
+
+
+def norb_of(node_features) -> int:
+    """Per-atom spinful orbital-slot count implied by a node_features tensor.
+
+    node_features is [N, NUM_ELEMENTS + norb]; the orbital flags occupy the
+    trailing columns. Deriving the width here (instead of hardcoding 18 or
+    slicing [:, 109:127]) is what keeps a 26-slot V4 graph from being silently
+    truncated to its first 18 slots — the failure mode that produces a
+    plausible-but-wrong Hamiltonian with no error anywhere.
+    """
+    norb = int(node_features.shape[1]) - NUM_ELEMENTS
+    if norb not in SUPPORTED_BASIS_SIZES:
+        raise ValueError(
+            f"node_features has {node_features.shape[1]} columns -> {norb} "
+            f"orbital flags; expected one of {SUPPORTED_BASIS_SIZES} "
+            f"(18 = legacy/INV, 26 = V4 enlarged).")
+    return norb
+
+
+def orbital_flags(node_features):
+    """The [N, norb] orbital-flag block (replaces `node_features[:, 109:127]`,
+    which silently returns 18 columns for a 26-slot graph)."""
+    return node_features[:, NUM_ELEMENTS:NUM_ELEMENTS + norb_of(node_features)]
 
 
 def orbital_index_to_labels(orbital_index: int):
@@ -71,8 +104,8 @@ def orbital_index_to_labels(orbital_index: int):
     Convention: orbital_index = spatial_index * 2 + spin_index.
     Returns ("s"|"pz"|..., "up"|"down").
     """
-    if not (0 <= orbital_index < 18):
-        raise ValueError(f"orbital_index must be in [0, 18), got {orbital_index}")
+    if not (0 <= orbital_index < 2 * len(SPATIAL_BASIS_LABELS)):
+        raise ValueError(f"orbital_index must be in [0, {2 * len(SPATIAL_BASIS_LABELS)}), got {orbital_index}")
     spatial = orbital_index // 2
     spin    = orbital_index % 2
     return SPATIAL_BASIS_LABELS[spatial], SPIN_BASIS_LABELS[spin]
@@ -127,10 +160,12 @@ def write_subspace_basis_file(
     if isinstance(active_mask, torch.Tensor):
         active_mask = active_mask.detach().cpu().numpy()
     active_mask = np.asarray(active_mask, dtype=bool)
-    if active_mask.shape[1] != 18:
+    if active_mask.shape[1] not in SUPPORTED_BASIS_SIZES:
         raise ValueError(
-            f"active_mask must have shape [num_atoms, 18], got {active_mask.shape}"
+            f"active_mask must have shape [num_atoms, {SUPPORTED_BASIS_SIZES}], "
+            f"got {active_mask.shape}"
         )
+    _NORB = int(active_mask.shape[1])   # 18 (legacy/INV) or 26 (V4)
 
     num_atoms = active_mask.shape[0]
     num_sub   = int(active_mask.sum())
@@ -140,15 +175,15 @@ def write_subspace_basis_file(
     energies_per_slot = None
     if onsite_energies is not None:
         oe = np.asarray(onsite_energies)
-        if oe.shape == (num_atoms, 18):
+        if oe.shape == (num_atoms, _NORB):
             energies_per_slot = oe
         elif oe.shape == (num_sub,):
             # Caller already collapsed to subspace order — re-distribute
             # back into the [num_atoms, 18] grid for uniform lookup.
-            grid = np.full((num_atoms, 18), np.nan)
+            grid = np.full((num_atoms, _NORB), np.nan)
             sub_cnt = 0
             for a in range(num_atoms):
-                for o in range(18):
+                for o in range(_NORB):
                     if active_mask[a, o]:
                         grid[a, o] = oe[sub_cnt]
                         sub_cnt += 1
@@ -167,7 +202,7 @@ def write_subspace_basis_file(
     for atom_idx in range(num_atoms):
         symbol, position = atoms[atom_idx]
         active_orbitals = []
-        for orbital_idx in range(18):
+        for orbital_idx in range(_NORB):
             if not active_mask[atom_idx, orbital_idx]:
                 continue
             spatial_label, spin_label = orbital_index_to_labels(orbital_idx)
@@ -196,7 +231,7 @@ def write_subspace_basis_file(
     document = {
         "format_version":   "1.0",
         "schema":           "tailwater-subspace-basis",
-        "per_atom_basis_size": 18,
+        "per_atom_basis_size": int(active_mask.shape[1]),
         "spatial_basis":    SPATIAL_BASIS_LABELS,
         "spin_basis":       SPIN_BASIS_LABELS,
         "ordering_convention":
@@ -249,7 +284,7 @@ def build_subspace_active_mask(node_features, onsite_target, e_lo, e_hi):
     -------
     active : BoolTensor [num_atoms, 18]
     """
-    structural_active = (node_features[:, 109:127] == 1)              # [N, 18]
+    structural_active = (orbital_flags(node_features) == 1)           # [N, norb]
 
     # Real part of the diagonal of each atom's 18x18 onsite block.
     # onsite_target is laid out as [..., real, imag] in the last dim.
@@ -276,7 +311,7 @@ def build_subspace_orbital_mapping(node_features, onsite_target, e_lo, e_hi):
                                         e_lo, e_hi)
     num_sub = int(active.sum().item())
 
-    mapping = torch.full((node_features.shape[0], 18), -1,
+    mapping = torch.full((node_features.shape[0], norb_of(node_features)), -1,
                          dtype=torch.long, device=node_features.device)
     if num_sub > 0:
         mapping[active] = torch.arange(num_sub, device=node_features.device)
@@ -324,8 +359,27 @@ def build_onsite_edge_subspace_masks(gdata, e_lo, e_hi):
 # SUBSPACE H(k) CONSTRUCTION  (mirrors train_wider.py)
 # =====================================================
 
+def resolve_R_table(gdata, neighbrs_arr, device):
+    """(R_table_tensor, canonical_storage) for a graph.
+
+    NEW-format graphs (the scale-invariant INV pipeline) carry a per-graph
+    ``gdata.R_table`` (row 0 = (0,0,0)) that ``inv_data[:, 2]`` indexes, and
+    store every bond ONCE in a geometric canonical direction. Legacy graphs
+    index the global 17-shell table and store R=0 bonds in both directions.
+    Detection is by attribute presence, so legacy inputs take the exact
+    pre-existing code path.
+    """
+    Rt = getattr(gdata, "R_table", None)
+    if Rt is not None:
+        return Rt.to(device).float(), True
+    t = torch.tensor(neighbrs_arr, dtype=torch.float32, device=device) \
+        if not torch.is_tensor(neighbrs_arr) else neighbrs_arr.to(device).float()
+    return t, False
+
+
 def construct_Hk_vectorized_subspace(edge_cplx, inv_data, mapping, num_sub,
-                                     kvec, NeighBrs_t, device, threshold=0.0):
+                                     kvec, NeighBrs_t, device, threshold=0.0,
+                                     canonical_storage=False):
     """Same vectorized H(k) builder as train_wider.py, parametrized by a
     subspace `mapping` (with -1 for inactive orbitals) and `num_sub`.
 
@@ -333,6 +387,13 @@ def construct_Hk_vectorized_subspace(edge_cplx, inv_data, mapping, num_sub,
     (global_row != -1) & (global_col != -1) check; the only thing this
     routine cares about is that num_sub matches the count of non-(-1)
     entries in `mapping`.
+
+    canonical_storage (default False = legacy, bit-identical behavior): set
+    True for NEW-format graphs, whose bonds are stored once in a geometric
+    canonical direction. There the R=0 upper-triangle de-duplication must
+    apply ONLY to the self-loop's (internally hermitian) onsite block —
+    different-atom R=0 bonds are single-stored and need their full block +
+    h.c. like any other bond.
     """
     num_k     = kvec.shape[0]
     num_edges = edge_cplx.shape[0]
@@ -340,16 +401,27 @@ def construct_Hk_vectorized_subspace(edge_cplx, inv_data, mapping, num_sub,
     Hk = torch.zeros((num_k, num_sub, num_sub),
                      dtype=torch.complex64, device=device)
 
-    atm1_flat = inv_data[:, 0].view(-1, 1, 1).expand(-1, 18, 18).flatten()
-    atm2_flat = inv_data[:, 1].view(-1, 1, 1).expand(-1, 18, 18).flatten()
-    k_flat    = inv_data[:, 2].view(-1, 1, 1).expand(-1, 18, 18).flatten()
+    _W = edge_cplx.shape[-1]          # per-edge block width (18 or 26)
+    atm1_flat = inv_data[:, 0].view(-1, 1, 1).expand(-1, _W, _W).flatten()
+    atm2_flat = inv_data[:, 1].view(-1, 1, 1).expand(-1, _W, _W).flatten()
+    k_flat    = inv_data[:, 2].view(-1, 1, 1).expand(-1, _W, _W).flatten()
 
-    local_row = torch.arange(18, device=device).view(1, 18, 1).expand(num_edges, 18, 18).flatten()
-    local_col = torch.arange(18, device=device).view(1, 1, 18).expand(num_edges, 18, 18).flatten()
+    local_row = torch.arange(_W, device=device).view(1, _W, 1).expand(num_edges, _W, _W).flatten()
+    local_col = torch.arange(_W, device=device).view(1, 1, _W).expand(num_edges, _W, _W).flatten()
 
     vals = edge_cplx.flatten()
     global_row = mapping[atm1_flat, local_row]
     global_col = mapping[atm2_flat, local_col]
+    if int(k_flat.max()) >= NeighBrs_t.shape[0]:
+        raise ValueError(
+            f"inv_data[:, 2] indexes up to {int(k_flat.max())} but the supplied "
+            f"R table has only {NeighBrs_t.shape[0]} rows. This graph is in the "
+            f"NEW distance-canonical format (V2.0/INV) and carries its own "
+            f"table: resolve it with\n"
+            f"    from tailwater import resolve_R_table\n"
+            f"    NBt, canon = resolve_R_table(gdata, NeighBrs, device)\n"
+            f"and pass canonical_storage=canon to this function. The global "
+            f"17-shell NeighBrs constant is legacy-format only.")
     R_vecs     = NeighBrs_t[k_flat]
 
     valid_mask = (global_row != -1) & (global_col != -1)
@@ -359,7 +431,11 @@ def construct_Hk_vectorized_subspace(edge_cplx, inv_data, mapping, num_sub,
     is_R_zero    = (k_flat == 0)
     is_diagonal  = (global_row == global_col)
     mask_not_diag  = ~(is_R_zero & is_diagonal)
-    mask_R0_unique = (~is_R_zero) | (is_R_zero & (global_row < global_col))
+    if canonical_storage:
+        same_atom = (atm1_flat == atm2_flat)
+        mask_R0_unique = (~(is_R_zero & same_atom)) | (global_row < global_col)
+    else:
+        mask_R0_unique = (~is_R_zero) | (is_R_zero & (global_row < global_col))
     final_mask = valid_mask & mask_not_diag & mask_R0_unique
 
     g_row = global_row[final_mask]
@@ -391,39 +467,81 @@ def construct_Hk_vectorized_subspace(edge_cplx, inv_data, mapping, num_sub,
 
 def Subspace_H_MSE_Loss(gdata, edge_pred, onsite_pred, e_lo, e_hi,
                         return_components=False):
-    """Per-element H MSE restricted to the [e_lo, e_hi] subspace.
+    """Per-element Hamiltonian **MAE** restricted to the [e_lo, e_hi] subspace.
 
-    Mathematically identical to the H MSE term in train_wider.py, but
-    the per-element error is weighted by the subspace masks before being
-    summed and normalized by the number of contributing (real + imag)
-    elements.  Predictions outside the active subspace produce zero
-    gradient, exactly matching the "freeze + mask" intent.
+    Matches the matrix-element loss trained in
+    ``TRAIN_MACE/MAE_TRAIN/ARR/train.py``: the mean, over active matrix
+    elements, of the *complex-magnitude* residual
+
+        |H_pred - H_target| = sqrt( (dRe)^2 + (dIm)^2 + 1e-12 )
+
+    — one value per matrix element (not real and imag counted
+    separately), with the edge (off-diagonal hopping) and onsite blocks
+    **pooled together** and normalized by the number of contributing
+    elements. There is no 10x edge weighting; every active element carries
+    equal weight, exactly as in the reference.
+
+    The ONLY difference from the training loss is the mask. Instead of
+    every structurally-populated orbital pair (``node_features[:,109:127]``),
+    only pairs whose BOTH orbitals lie inside the energy window
+    [e_lo, e_hi] contribute (:func:`build_onsite_edge_subspace_masks`), so
+    this scores the Hamiltonian error over exactly the blocks that shape
+    the in-window bands. Elements outside the subspace get zero gradient.
+
+    Notes
+    -----
+    * Self-loop edges are dropped from the edge term (their block is the
+      onsite block, scored via ``onsite_pred``); the ``non_self_loop``
+      factor does this, matching the reference's ``edge_mask``.
+    * The 1e-12 inside the sqrt keeps the gradient finite when a residual
+      is exactly zero.
+    * The name is kept for backward compatibility (it is aliased as
+      ``Subspace_H_MAE_Loss``); the quantity it returns is an MAE.
+
+    Returns
+    -------
+    torch.Tensor
+        Scalar pooled complex-magnitude MAE (eV). If
+        ``return_components=True``, returns ``(mae, onsite_mae, edge_mae)``
+        with the two per-block MAEs for diagnostics.
     """
-    edge_pred   = edge_pred.reshape(gdata.edge_index.shape[1], 18, 18, 2)
-    onsite_pred = onsite_pred.reshape(gdata.node_features.shape[0], 18, 18, 2)
+    _W = int(round((edge_pred.numel() // (gdata.edge_index.shape[1] * 2)) ** 0.5))
+    edge_pred   = edge_pred.reshape(gdata.edge_index.shape[1], _W, _W, 2)
+    onsite_pred = onsite_pred.reshape(gdata.node_features.shape[0], _W, _W, 2)
 
     target       = gdata.edge_targets[:, 0, :, :, :]
     is_self_loop = (gdata.edge_vectors.norm(dim=-1) == 0)
-    weights      = torch.sign(torch.abs(gdata.edge_vectors.norm(dim=1))).view(-1, 1, 1, 1)
+    # 1 on genuine hopping edges, 0 on self-loops — drops the onsite block
+    # from the edge term (it is scored via onsite_pred). [E, 1, 1].
+    non_self_loop = torch.sign(torch.abs(gdata.edge_vectors.norm(dim=1))).view(-1, 1, 1)
 
     M_onsite, M_edge, _ = build_onsite_edge_subspace_masks(gdata, e_lo, e_hi)
+    edge_mask = M_edge * non_self_loop                                    # [E, 18, 18]
 
-    # Edge MSE (off-diagonal hoppings). The pre-existing `weights`
-    # multiplier zeros out the self-loop slots in `edge_pred` before MSE,
-    # mirroring train_wider.py.
-    edge_err = (weights * (edge_pred - target)) * M_edge.unsqueeze(-1)     # [E, 18, 18, 2]
-    n_edge   = (M_edge.sum() * 2).clamp(min=1.0)                            # *2 for real+imag
-    mse_edge = (edge_err ** 2).sum() / n_edge
+    # ---- Complex-magnitude residual per matrix element (|z| = |z_pred - z_tgt|) ----
+    edge_res  = edge_pred - target                                        # [E, 18, 18, 2]
+    edge_cplx = torch.sqrt(edge_res[..., 0] ** 2
+                           + edge_res[..., 1] ** 2 + 1e-12)               # [E, 18, 18]
 
-    # Onsite MSE.
-    onsite_err = (onsite_pred - target[is_self_loop]) * M_onsite.unsqueeze(-1)
-    n_onsite   = (M_onsite.sum() * 2).clamp(min=1.0)
-    mse_onsite = (onsite_err ** 2).sum() / n_onsite
+    onsite_res  = onsite_pred - target[is_self_loop]                      # [N, 18, 18, 2]
+    onsite_cplx = torch.sqrt(onsite_res[..., 0] ** 2
+                             + onsite_res[..., 1] ** 2 + 1e-12)           # [N, 18, 18]
 
-    loss = mse_onsite + 10.0 * mse_edge      # same edge/onsite weighting as train_wider.py
+    # ---- Pooled MAE over active (in-window) elements ----
+    resid = (edge_cplx * edge_mask).sum() + (onsite_cplx * M_onsite).sum()
+    count = (edge_mask.sum() + M_onsite.sum()).clamp(min=1.0)
+    mae   = resid / count
+
     if return_components:
-        return loss, mse_onsite, mse_edge
-    return loss
+        onsite_mae = (onsite_cplx * M_onsite).sum() / M_onsite.sum().clamp(min=1.0)
+        edge_mae   = (edge_cplx * edge_mask).sum() / edge_mask.sum().clamp(min=1.0)
+        return mae, onsite_mae, edge_mae
+    return mae
+
+
+# Accurate-name alias (the loss is an MAE, not an MSE); kept alongside the
+# legacy name so existing imports keep working.
+Subspace_H_MAE_Loss = Subspace_H_MSE_Loss
 
 
 def make_eigenvalue_only_data(gdata, kvecs, eigs_per_k, e_lo, e_hi):
@@ -489,8 +607,27 @@ def make_eigenvalue_only_data(gdata, kvecs, eigs_per_k, e_lo, e_hi):
 
 def Eigenvalue_Only_Loss(gdata, edge_pred, onsite_pred, e_lo, e_hi,
                          decay_sigma=None, neighbrs_arr=None,
-                         return_diagnostic=False, weight_center=None):
+                         return_diagnostic=False, weight_center=None,
+                         subspace_mapping=None, num_sub=None):
     """Eigenvalue-only fine-tuning loss — no target Hamiltonian required.
+
+    Two modes, selected by `subspace_mapping`:
+
+    * FULL model (``subspace_mapping is None``, default) — builds the full
+      predicted H(k) and, per k, matches the in-window target eigenvalues
+      to the predicted bands closest to the window center. Use this when
+      you bring your OWN eigenvalues (e.g. DFT bands) and have no orbital
+      assignment for the subspace.
+
+    * DOWNFOLD (``subspace_mapping`` + ``num_sub`` given) — builds the
+      predicted H(k) restricted to the FIXED retained-orbital subspace
+      described by ``subspace_mapping`` ([N,18] with -1 for dropped
+      orbitals). This is the setup a subspace *projection* needs: the loss
+      trains exactly the downfolded model that gets exported, so what is
+      fit is what is shipped (train == export). Fitting the full model and
+      then naively slicing it out (the old behaviour) gives a great loss
+      but wrong bands, because slicing discards the hybridization with the
+      dropped orbitals.
 
     The customer provides, per material:
         gdata.kpts              [num_k, 3]            custom k-coordinates
@@ -554,33 +691,50 @@ def Eigenvalue_Only_Loss(gdata, edge_pred, onsite_pred, e_lo, e_hi,
 
     if neighbrs_arr is None:
         neighbrs_arr = NeighBrs
-    NeighBrs_t = torch.tensor(neighbrs_arr, dtype=torch.float32, device=device) \
-        if not torch.is_tensor(neighbrs_arr) else neighbrs_arr.to(device).float()
+    # NEW-format graphs override with their per-graph R_table (legacy path
+    # resolves to neighbrs_arr exactly as before).
+    NeighBrs_t, _canon = resolve_R_table(gdata, neighbrs_arr, device)
 
     # ---- Build the FULL predicted edge tensor (same as the other losses) ----
-    edge_pred_r   = edge_pred.reshape(gdata.edge_index.shape[1], 18, 18, 2)
+    _Wr = norb_of(gdata.node_features)
+    edge_pred_r   = edge_pred.reshape(gdata.edge_index.shape[1], _Wr, _Wr, 2)
     is_self_loop  = (gdata.edge_vectors.norm(dim=-1) == 0)
     weights_h     = torch.sign(torch.abs(gdata.edge_vectors.norm(dim=1))).view(-1, 1, 1, 1)
     edge_pred_full = weights_h * edge_pred_r
     edge_pred_full[is_self_loop] = onsite_pred
     pred_cplx = edge_pred_full[..., 0] + 1j * edge_pred_full[..., 1]
 
-    # ---- Full orbital mapping (no energy filter) ----
-    full_mapping, num_wann = _build_full_orbital_mapping(gdata.node_features)
-    if num_wann < 2:
+    # ---- Orbital mapping: FULL model, or a FIXED downfold subspace ----
+    if subspace_mapping is not None:
+        _mapping = subspace_mapping.to(device)
+        _num     = int(num_sub)
+        _thresh  = 0.0        # keep every retained hopping in the downfold
+    else:
+        _mapping, _num = _build_full_orbital_mapping(gdata.node_features)
+        _thresh = 0.01
+    if _num < 2:
         zero = torch.tensor(0.0, device=device, requires_grad=True)
         if return_diagnostic:
-            return zero, num_wann, 0, 0
+            return zero, _num, 0, 0
         return zero
 
     # ---- Predicted H(k) at the customer's custom k-points ----
     Hk_pred_full = construct_Hk_vectorized_subspace(
-        pred_cplx, gdata.inv_data, full_mapping, num_wann,
-        kvec, NeighBrs_t, device, threshold=0.01,
+        pred_cplx, gdata.inv_data, _mapping, _num,
+        kvec, NeighBrs_t, device, threshold=_thresh,
+        canonical_storage=_canon,
     )
-    eig_pred_full = torch.linalg.eigvalsh(Hk_pred_full)        # [num_k, num_wann]
+    eig_pred_full = torch.linalg.eigvalsh(Hk_pred_full)        # [num_k, _num]
 
     # ---- Per-k matching ----
+    # Anchored pairing (optional): gdata.target_model_idx [num_k, max_n] names, for every target, the model band it
+    # belongs to (index in the ascending spectrum; -1 = drop). Built from band counts below the gap / E_F, it keeps
+    # valence on valence and conduction on conduction whatever the window. Without it, the n targets are paired with
+    # the n predicted bands closest to the window centre, which slips by whole bands when the model and the reference
+    # have different numbers of bands inside a wide window.
+    anchor = getattr(gdata, "target_model_idx", None)
+    if anchor is not None:
+        anchor = anchor.to(device).long()
     num_k = eig_pred_full.shape[0]
     total_weighted_err = torch.tensor(0.0, device=device)
     total_weight       = torch.tensor(0.0, device=device)
@@ -596,12 +750,25 @@ def Eigenvalue_Only_Loss(gdata, edge_pred, onsite_pred, e_lo, e_hi,
 
         E_t_k = target_eigs[k_idx][valid]   # already sorted ascending by make_eigenvalue_only_data
 
+        if anchor is not None:
+            mi = anchor[k_idx][valid]
+            ok = (mi >= 0) & (mi < eig_pred_full.shape[1])
+            if not bool(ok.any()):
+                continue
+            E_t_paired = E_t_k[ok]
+            E_p_paired = eig_pred_full[k_idx][mi[ok]]
+            n_match_total += int(ok.sum().item())
+            w_k = torch.exp(-((E_t_paired - wcenter) ** 2) * inv_two_sigma2)
+            total_weighted_err = total_weighted_err + (w_k * torch.abs(E_p_paired - E_t_paired)).sum()
+            total_weight       = total_weight + w_k.sum()
+            continue
+
         # The n_target_k predicted eigenvalues closest to the window center
         # define the effective subspace at this k. torch.topk(..., largest=False)
         # gives the smallest-distance entries — i.e., the closest values.
         E_p_full_k = eig_pred_full[k_idx]
         dist       = torch.abs(E_p_full_k - center)
-        n_take     = min(n_target_k, num_wann)
+        n_take     = min(n_target_k, _num)
         _, idx_closest = torch.topk(dist, n_take, largest=False)
         E_p_sub_k, _   = torch.sort(E_p_full_k[idx_closest])
         n_match_total += n_take
@@ -617,12 +784,12 @@ def Eigenvalue_Only_Loss(gdata, edge_pred, onsite_pred, e_lo, e_hi,
     if total_weight.item() == 0.0:
         zero = torch.tensor(0.0, device=device, requires_grad=True)
         if return_diagnostic:
-            return zero, num_wann, n_target_total, n_match_total
+            return zero, _num, n_target_total, n_match_total
         return zero
 
     loss = total_weighted_err / total_weight
     if return_diagnostic:
-        return loss, num_wann, n_target_total, n_match_total
+        return loss, _num, n_target_total, n_match_total
     return loss
 
 
@@ -631,9 +798,9 @@ def _build_full_orbital_mapping(node_features):
     orbitals (node_features[:, 109:127] == 0) get -1. No energy filter is
     applied — this is the mapping for the full-system target H(k).
     """
-    active_mask = (node_features[:, 109:127] == 1)
+    active_mask = (orbital_flags(node_features) == 1)
     num_wann = int(active_mask.sum().item())
-    mapping = torch.full((node_features.shape[0], 18), -1,
+    mapping = torch.full((node_features.shape[0], norb_of(node_features)), -1,
                          dtype=torch.long, device=node_features.device)
     if num_wann > 0:
         mapping[active_mask] = torch.arange(num_wann,
@@ -688,15 +855,17 @@ def Subspace_EigLoss(gdata, edge_pred, onsite_pred, kvec, NeighBrs_arr,
 
     kvec_t = torch.tensor(kvec, dtype=torch.float32, device=device) \
         if not torch.is_tensor(kvec) else kvec.to(device).float()
-    NeighBrs_t = torch.tensor(NeighBrs_arr, dtype=torch.float32, device=device) \
-        if not torch.is_tensor(NeighBrs_arr) else NeighBrs_arr.to(device).float()
+    # NEW-format graphs override the table with their own R_table (legacy
+    # graphs resolve to NeighBrs_arr exactly as before).
+    NeighBrs_t, _canon = resolve_R_table(gdata, NeighBrs_arr, device)
 
     # ---- Build the FULL predicted edge tensor (with onsite at self-loops) ----
     # This is the same prediction the model produced — we don't re-derive it;
     # we just route it through TWO different orbital mappings to get the two
     # H(k) we need (full target H(k) for the band reference, subspace pred H(k)
     # for the bands we're learning to fit).
-    edge_pred_r   = edge_pred.reshape(gdata.edge_index.shape[1], 18, 18, 2)
+    _Wr = norb_of(gdata.node_features)
+    edge_pred_r   = edge_pred.reshape(gdata.edge_index.shape[1], _Wr, _Wr, 2)
     is_self_loop  = (gdata.edge_vectors.norm(dim=-1) == 0)
     weights_h     = torch.sign(torch.abs(gdata.edge_vectors.norm(dim=1))).view(-1, 1, 1, 1)
     edge_pred_full = weights_h * edge_pred_r
@@ -732,10 +901,12 @@ def Subspace_EigLoss(gdata, edge_pred, onsite_pred, kvec, NeighBrs_arr,
     Hk_target_full = construct_Hk_vectorized_subspace(
         target_cplx, gdata.inv_data, full_mapping, num_wann,
         kvec_t, NeighBrs_t, device, threshold=0.01,
+        canonical_storage=_canon,
     )
     Hk_pred_sub = construct_Hk_vectorized_subspace(
         pred_cplx, gdata.inv_data, sub_mapping, num_sub,
         kvec_t, NeighBrs_t, device, threshold=0.01,
+        canonical_storage=_canon,
     )
 
     eig_target_full = torch.linalg.eigvalsh(Hk_target_full)   # [num_k, num_wann]

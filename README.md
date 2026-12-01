@@ -12,6 +12,35 @@ Client + post-processing toolkit for the **Tailwater** Wannier-Hamiltonian infer
 
 ---
 
+## New in 0.14: the current Tailwater model and the desktop app as a Python API
+
+```python
+import tailwater as tw
+client = tw.Client()                     # TAILWATER_USER / TAILWATER_PASSWORD, or Client.save_credentials(...)
+mat = tw.Material.from_file("TiO2.cif", client=client, workdir="runs/TiO2")
+mat.compute()                            # one API call (cached by content: re-running spends no credits)
+mat.bands(project="element").plot()      # fat bands
+mat.dos(mesh=16, project="shell").plot()
+print(mat.effective_masses().summary())
+```
+
+Every app tab has a counterpart: `tw.band_structure`, `tw.dos`, `tw.fermi_surface`, `tw.effective_masses`,
+`tailwater.finite` (supercells, defects), `tailwater.transport` (WannierBerri presets, KPM), `tailwater.negf.Device`,
+`tailwater.phonons` (+ SCPH), `tailwater.dielectric` (eps, Born charges), `tailwater.eph` (finite-difference
+lambda / Tc / rho), `tailwater.hubbard`, `tailwater.dft` (DFT inputs, eigenvalue fine-tuning),
+`tailwater.long_range_auto`. See `docs/desktop_app_equivalents.rst` and `examples/20_*.py` - `29_*.py`.
+Many-geometry workflows take `dry_run=True` to print the number of API calls first.
+
+**Models.** 0.14 uses the current Tailwater model by default (`tw.DEFAULT_MODEL`; displayed "Tailwater", sent to the
+API as `?model=SANJUAN`). The previous model stays available with `Client(model="V4.0")`; `tw.list_models()` lists
+both. Calls that name no model (tailwater 0.13 and older, raw HTTP) still get V4.0 from the server, so older
+scripts see no change. Heads fine-tuned on one model apply only to that model.
+
+**Built-in long-range correction.** Every Hamiltonian of the current model carries a smoothed band-alignment shift
+(one constant per atom, a no-op in a bulk crystal or a slab of one material). `Client(return_long_range=True)` also
+returns the per-atom values, which `tailwater.long_range_auto.auto` reports and builds on, and fine-tuning keeps the
+shift in the loop, so a fine-tuned head served by the API gives exactly the Hamiltonian that was fitted.
+
 ## Installation
 
 ```bash
@@ -23,6 +52,10 @@ Optional extras:
 ```bash
 pip install "tailwater[scatter]"        # if torch_scatter import fails
 pip install "tailwater[seekpath]"       # enables auto k-path mode of bulk_band_structure
+pip install "tailwater[wb]"             # WannierBerri: tailwater.transport, dielectric eps_inf
+pip install "tailwater[phonons]"        # phonopy + spglib: tailwater.phonons, .eph, Born charges
+pip install "tailwater[mace]"           # MACE calculators for tailwater.mlip (any ASE calculator also works)
+pip install "tailwater[all]"            # all of the above except kwant (use conda-forge for kwant)
 pip install "tailwater[dev]"            # pytest, ruff, build, twine
 ```
 
@@ -163,13 +196,14 @@ from tailwater import (
     FermiArcMap,
 )
 
-# Load the HDF5 the API produced — returns a tbmodels.Model with .to_pb()
-model = tb_model.load("outputs/wannier90_hr.hdf5")
-
-# Bulk DOS (KPM, k-mesh averaged)
-result = BulkDOS(model, k_mesh=(8, 8, 8), energies=(-4, 4),
-                 NC=2048, NV=4).run()
+# Bulk DOS — reads the sparse .npz the API returns, in states/eV per cell
+# (it integrates to num_wann; run() prints that sum rule). Exact diagonalisation
+# below ~4000 orbitals, KPM above — method="auto" decides.
+result = BulkDOS("outputs/wannier90_hr.npz", k_mesh=(8, 8, 8), energies=(-4, 4)).run()
 result.figure.savefig("bulk_dos.png")
+
+# The surface calculators below take a dense tbmodels model
+model = tb_model.load("outputs/wannier90_hr.hdf5")
 np.savez("bulk_dos.npz", **result.as_dict())
 
 # Surface spectral density along a k-path (KPM)
@@ -189,7 +223,7 @@ result = SurfaceGreensFunction(
     energies=np.linspace(-1, 1, 201),
     k_path=[[0, 0.5, 0], [0, 0, 0], [0.333, 0.333, 0]],
     k_labels=["M", r"$\Gamma$", "K"],
-    N_path=101, thickness=6, NN=5, eps=0.005,
+    N_path=101, thickness=6, NN=30, eps=0.005,
 ).run()
 np.savez("surface_gf.npz", **result.as_dict())
 
@@ -220,7 +254,102 @@ fig = bulk_band_structure(model, auto=True, structure=structure,
 fig.savefig("bands_auto.png")
 ```
 
-Each post-processing class accepts either an HDF5 path (`str`) or an in-memory `tbmodels.Model`. The `.run()` method returns a typed `Result` dataclass with raw NumPy arrays and matplotlib `Figure` objects.
+`BulkDOS`, `BandStructure`, `compute_band_edges` and `align_to_vbm` take a sparse `.npz` path or a `SparseHR` **natively** — no conversion, and none of the dense-model cost. They also accept an HDF5 path or an in-memory `tbmodels.Model`. So do `SurfaceGreensFunction` and `FermiArcMap`, which build their Lopez-Sancho layer blocks straight from the bulk `H(R)` and never construct a supercell at all. Only `SurfaceSpectralDensity` still needs a dense model, because its KPM recursion wants the whole slab Hamiltonian rather than two blocks of it. Every `.run()` returns a typed `Result` dataclass with raw NumPy arrays and matplotlib `Figure` objects.
+
+### 4. Local DOS — which atom, which shell, where in the cell
+
+`tailwater.ldos` resolves the density of states by atom, species, orbital shell,
+or any predicate you pass, and renders it in real space. Sparse-native;
+`method="auto"` uses exact eigenvector projections below 4000 orbitals and
+group-restricted KPM above.
+
+```python
+from tailwater import local_dos, ldos_map, ldos_volume
+
+# DOS per species — the curves sum to the total DOS, and each integrates
+# to that group's own orbital count. `by` also takes "atom" or "shell",
+# or pass select=<predicate> for an arbitrary group.
+res = local_dos("wannier90_hr.npz", by="species", energies=(-6, 6), n_energies=400)
+res.figure.savefig("ldos_species.png")
+
+# Per-atom weight at one energy, for a structure viewer
+m = ldos_map("wannier90_hr.npz", energy=-1.0)
+m.to_xyz("ldos.xyz")            # extended XYZ, LDOS as a per-atom property (OVITO)
+
+# Real-space field rho(r) on one unit cell, with periodic image summation
+vol = ldos_volume("wannier90_hr.npz", energy=-1.0)
+vol.to_cube("ldos.cube")        # OVITO, VESTA, VMD and py3Dmol read this directly
+```
+
+On MgSe this reads out the chemistry directly: at −1 eV the weight is Se-p and
+the field peaks on the Se site; at +3 eV it is Mg s′/p′ — the conduction band is
+carried by shells the 18-slot basis did not contain. See `examples/11_local_dos.py`.
+
+### 5. Long-range corrections — interfaces, contacts, polar layers
+
+A Tailwater Hamiltonian is built from atomic environments a few Å wide. It gets each
+material's bands right, but it cannot see two long-range effects: the band alignment
+between different materials (offsets, Schottky barriers) and the macroscopic field of
+polarization charges. `long_range` restores whichever a structure needs, from the
+Hamiltonian alone — no DFT offsets, no dielectric constants, no bulk references — and
+changes only on-site energies.
+
+```python
+from tailwater import SparseHR, long_range
+from ase.io import read
+
+hr = SparseHR.load("wannier90_hr.npz")
+atoms = read("structure.extxyz")        # same atom order as the Hamiltonian
+
+res = long_range(hr, atoms)             # labels="..." to name the layers yourself
+print(res.summary())                    # geometry, what was applied, band edges, flags
+res.hr                                  # corrected SparseHR for bands, DOS, LDOS, transport
+res.lineup.vbm_offsets()                # valence-band offsets between touching layers
+res.save("long_range_out")              # report (JSON), corrected H(R), figure
+```
+
+- **Alignment** (two or more materials): each layer is flattened, then every
+  interface step is set to the screened charge-neutrality step N + S·D, all read
+  from the Hamiltonian. A metal is the reference, with its Fermi level at 0.
+- **Polarization fields** (planar stacks): bound sheet charges from formal
+  oxidation states (or the model's own charges), a 1D Poisson equation, and the
+  model's electrons responding self-consistently, including the metallization of
+  polar surfaces.
+
+On 21 semiconductor interfaces (InterMat) the error in the valence-band offset
+against experiment falls from 0.64 to 0.23 eV, the same as r2SCAN DFT. Fields
+are semi-quantitative (within about 2x). See `docs/api/long_range.rst`.
+
+With the current model the alignment step is already built into the served Hamiltonian;
+`tailwater.long_range_auto.auto(hr, atoms, latents=hr.meta.get("long_range_latents"))` reports it and adds the
+interface-dipole and polar-field steps where they apply (`plan(hr, atoms)` says what it would do).
+
+### The enlarged basis (26 slots)
+
+The current model and V4.0 give some elements (Cu, for example) an enlarged
+**26-slot** basis — the legacy 18 plus an s′/p′ shell — while the others keep 18 or fewer
+(the basis per element can differ between models). Two consequences for your code:
+
+- **Do not assume 18 orbitals per atom.** Read `active_projections` from the
+  returned `meta.json`; it is the server's authoritative per-atom slot listing,
+  and `restrict_orbitals(..., active_projections=...)` takes it directly. Without a
+  `meta.json`, build the same listing from the `.win` with
+  `active_projections_from_win("input.win")`. The local-DOS
+  functions do this for you when the model is loaded from its bundle directory,
+  or take `win="input.win"` explicitly.
+- **Check the energy reference.** `meta.json` states it: `VBM = 0` for gapped
+  systems, `E_F = 0` for metals. It is not inferable from the Hamiltonian, and
+  `tailwater.fermi` needs it (or an explicit electron count) to place the
+  Fermi level.
+
+- **Wannierize in the same basis.** `tailwater.model_projections(structure)` gives
+  each site's shells (bcc Mo: `s p d s′`; Cu: `s p d s′ p′`; Mo in an oxide:
+  `s p d`), and `tailwater.dft.write_wannier_inputs(...)` writes the `.win` with
+  them: the s′/p′ shells go on a second line for the same site,
+  `f=x,y,z:l=0:r=2`. The resulting `_hr.dat` matches the model orbital for orbital.
+
+Fine-tuning works through the same `multi_finetune` entry points, which take
+their basis width from the graph.
 
 ---
 
@@ -289,8 +418,10 @@ pb_lattice = to_pb(model)
   `to_kwant()` methods if you already hold the object; the top-level functions are
   the format-agnostic entry points.
 
-Once converted (or via `as_tbmodels`), every post-processing calculator above
-(`BulkDOS`, `SurfaceGreensFunction`, `bulk_band_structure`, …) works unchanged.
+`BulkDOS`, `BandStructure`, `compute_band_edges` and `align_to_vbm` need no conversion
+at all — hand them the `.npz` or the `SparseHR`. Convert only for the surface
+calculators (`SurfaceSpectralDensity`, `SurfaceGreensFunction`, `FermiArcMap`),
+which build their slabs with tbmodels.
 
 ---
 
@@ -337,16 +468,29 @@ build_hr_model_fast(edge_pred, onsite_pred, gdata, LM, atoms)   # vectorized
 write_hr_output(hr_model, out_path, fmt="hdf5"|"hr_dat")
 
 # Post-processing calculators (each has a .run() method returning a Result)
-BulkDOS(model_or_path, k_mesh, energies, NC, NV, device)
+BulkDOS(model_or_path, k_mesh, energies,                     # -> states/eV per cell
+        method="auto"|"exact"|"kpm", resolution=None,        # resolution in eV
+        sigma=None, NC=2048, NV=4, exact_max_orbitals=4000, device="cpu")
+BandStructure(model_or_path, k_points, k_labels=None, spacing=0.01, ...)
 SurfaceSpectralDensity(model_or_path, surface, LZ, energies, k_path, ...)
 SurfaceGreensFunction(model_or_path, surface, energies, k_path, thickness, NN, eps, ...)
 FermiArcMap(model_or_path, surface, energy, Nx, Ny, thickness, NN, eps, ...)
 generate_k_path(k_points, N_path, labels=None, rec_vecs=None)
 
+# Long-range corrections: band alignment of heterostructures + polarization fields
+long_range(hr, atoms, labels=None, align="auto", polar="auto",   # -> LongRangeResult
+           steps="neutrality", device="auto", lineup_opts=None, polar_opts=None, ...)
+ZeroFieldLineup(hr, atoms, labels=None, steps="frozen", ...).run()   # alignment alone; long_range uses steps="neutrality"
+bulk_polarization(hr, atoms, axis=2)                          # King-Smith-Vanderbilt: dict(P [C/m^2], quantum, ...)
+planar_field(hr, atoms, regions, kpts, ...)                   # polarization field alone
+
 # Fermi / band-edge helpers (non-metals)
-compute_band_edges(model_or_path, k_mesh=(4,4,4))            # -> {"vbm","cbm","gap","is_metal"}
-align_to_vbm(model_or_path, k_mesh=(4,4,4),                  # -> new model with VBM = 0
-             fermi_level=None, if_metal="warn")
+compute_band_edges(model_or_path, k_mesh=(4,4,4),            # -> {"vbm","cbm","gap","is_metal"}
+                   n_occ=None, ref_tol=1e-5)                 # pass n_occ if the zero
+                                                             # may not lie in the gap
+align_to_vbm(model_or_path, k_mesh=(4,4,4),                  # -> same type in, shifted
+             fermi_level=None, if_metal="warn")              # (output is already
+                                                             #  VBM-referenced: rarely needed)
 
 # Constants
 NUM_ELEMENTS   # 109

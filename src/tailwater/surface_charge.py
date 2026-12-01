@@ -45,7 +45,26 @@ import numpy as np
 def _hd_from_tbmodels(m) -> dict:
     """tbmodels.Model -> hermitian, +/-R-complete H(R) dict + lattice/positions.
 
-    tbmodels stores only the +R half; we hermitian-complete (H(-R)=H(R)†).
+    tbmodels stores a REDUCED H(R): the physical Bloch Hamiltonian is
+
+        H(k) = sum_R ( M_R e^{+ik.R} + M_R^dag e^{-ik.R} )
+
+    so we hermitian-complete every R. **Including R = 0**: that sum runs over
+    R = 0 as well, which means the stored on-site block is exactly HALF the
+    physical one (verified: `m.hop[(0,0,0)].diagonal()` is 0.5 * the model's
+    on-site energies, and tbmodels' own `hamilton()` doubles it).
+
+    Skipping R = 0 here — which looks right, since -R == R there and completing
+    it seems to write the same key twice — left every H(k) short by h0^dag, i.e.
+    missing half the on-site matrix at every k. That is not a rigid shift: the
+    on-site block is not proportional to the identity, so bands move by
+    different amounts (measured 3.3 eV on Si, 37.8 on MgSe, 56.7 on fcc Cu) and
+    the occupied count goes with them (MgSe lost 1.3 electrons/cell).
+
+    Two things failed to catch it, both worth knowing: `H_of_k`'s closing
+    `0.5*(H + H^dag)` is a no-op here because the half-block is already
+    hermitian, and `supercell_self_check` compares two Hamiltonians built from
+    this same dict, so the error cancels and it reports ~1e-15.
     """
     A   = np.array(m.uc, float)
     pos = np.array(m.pos, float)
@@ -53,10 +72,9 @@ def _hd_from_tbmodels(m) -> dict:
     half = {tuple(int(x) for x in R): np.array(M, complex) for R, M in m.hop.items()}
     Hd: dict = {}
     for R, M in half.items():
-        Hd[R] = Hd.get(R, np.zeros_like(M)) + M
-        if R != (0, 0, 0):
-            nR = tuple(-x for x in R)
-            Hd[nR] = Hd.get(nR, np.zeros_like(M)) + M.conj().T
+        nR = tuple(-x for x in R)          # (0,0,0) for R = 0, which is the point
+        Hd[R]  = Hd.get(R,  np.zeros_like(M)) + M
+        Hd[nR] = Hd.get(nR, np.zeros_like(M)) + M.conj().T
     return dict(Hd=Hd, A=A, pos=pos, norb=norb)
 
 

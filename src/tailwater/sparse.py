@@ -23,6 +23,7 @@ that auto-detects sparse-``.npz`` vs dense-``.hdf5``/``_hr.dat`` inputs, use the
 ``pybinding`` and ``kwant`` are optional and imported lazily only inside the
 ``to_pb`` / ``to_kwant`` builders.
 """
+import json
 import warnings
 
 import numpy as np
@@ -41,10 +42,10 @@ class SparseHR:
     implied), with the R=0 diagonal carried separately in ``on_site``.
     """
     __slots__ = ("num_wann", "on_site", "rows", "cols", "Rs", "vals",
-                 "cell", "positions")
+                 "cell", "positions", "basis", "meta", "_csr_cache")
 
     def __init__(self, num_wann, on_site, rows, cols, Rs, vals,
-                 cell=None, positions=None):
+                 cell=None, positions=None, basis=None, meta=None):
         self.num_wann = int(num_wann)
         self.on_site = np.asarray(on_site, float)
         self.rows = np.asarray(rows, np.int64)
@@ -53,6 +54,11 @@ class SparseHR:
         self.vals = np.asarray(vals, np.complex128)
         self.cell = None if cell is None else np.asarray(cell, float).reshape(3, 3)
         self.positions = None if positions is None else np.asarray(positions, float)
+        # [{element, slots}] per atom in H(R) orbital order (see tailwater.hr.basis_of); optional
+        self.basis = None if basis is None else [dict(element=str(b["element"]),
+                                                      slots=[int(x) for x in b["slots"]]) for b in basis]
+        # free-form provenance: model, head, hop_threshold, zero ("E_F" | "VBM"), source ...
+        self.meta = dict(meta) if meta else {}
 
     def __repr__(self):
         geo = "with geometry" if self.cell is not None else "no geometry"
@@ -73,6 +79,10 @@ class SparseHR:
             d["cell"] = self.cell
         if self.positions is not None:
             d["positions"] = self.positions
+        if self.basis is not None:
+            d["basis_json"] = np.array(json.dumps(self.basis))
+        if self.meta:
+            d["meta_json"] = np.array(json.dumps(self.meta, default=str))
         np.savez_compressed(
             path if str(path).endswith(".npz") else f"{path}.npz", **d)
         return path
@@ -82,10 +92,26 @@ class SparseHR:
         """Reload a SparseHR from an API ``wannier90_hr.npz`` (or one written by
         :meth:`save`) — no graph/model needed."""
         z = np.load(path, allow_pickle=False)
+        basis = json.loads(str(z["basis_json"])) if "basis_json" in z.files else None
+        meta = json.loads(str(z["meta_json"])) if "meta_json" in z.files else None
         return cls(int(z["num_wann"]), z["on_site"], z["rows"], z["cols"],
                    z["Rs"], z["vals"],
                    cell=z["cell"] if "cell" in z.files else None,
-                   positions=z["positions"] if "positions" in z.files else None)
+                   positions=z["positions"] if "positions" in z.files else None,
+                   basis=basis, meta=meta)
+
+    def copy(self):
+        """Deep copy (arrays, basis and meta)."""
+        return SparseHR(self.num_wann, self.on_site.copy(), self.rows.copy(), self.cols.copy(), self.Rs.copy(),
+                        self.vals.copy(), cell=None if self.cell is None else self.cell.copy(),
+                        positions=None if self.positions is None else self.positions.copy(),
+                        basis=self.basis, meta=self.meta)
+
+    def eig(self, kpts, vectors=False, device="cpu"):
+        """Sorted eigenvalues at fractional ``kpts`` (K, num_wann) [and eigenvectors, columns]; batched and
+        chunked (see :func:`tailwater.hr.eig`)."""
+        from .hr import eig
+        return eig(self, kpts, vectors=vectors, device=device)
 
     # ---- spectra (sparse; large num_wann OK) ----
     def Hk(self, k):
@@ -94,13 +120,31 @@ class SparseHR:
         and its conjugate at ``(j, i)``; ``on_site`` fills the diagonal.
         Vectorised -> O(nnz)."""
         import scipy.sparse as sp
+        nw = self.num_wann
         ph = np.exp(2j * np.pi * (self.Rs @ np.asarray(k, float)))
         d = ph * self.vals
-        nw = self.num_wann
-        r = np.concatenate([self.rows, self.cols, np.arange(nw)])
-        c = np.concatenate([self.cols, self.rows, np.arange(nw)])
         data = np.concatenate([d, np.conj(d), self.on_site.astype(complex)])
-        return sp.coo_matrix((data, (r, c)), shape=(nw, nw)).tocsr()
+
+        # The sparsity pattern does not depend on k — only the values do. Going
+        # through COO every call re-sorts indices and re-sums duplicates for the
+        # same structure each time, which cost as much as the eigensolver in a
+        # k-loop. Build the structure once, then scatter values into it.
+        cache = getattr(self, "_csr_cache", None)
+        if cache is None or cache[0] != nw or cache[3].size != data.size:
+            r = np.concatenate([self.rows, self.cols, np.arange(nw)])
+            c = np.concatenate([self.cols, self.rows, np.arange(nw)])
+            struct = sp.coo_matrix((np.ones(data.size), (r, c)), shape=(nw, nw)).tocsr()
+            struct.sort_indices()
+            rows_of_slot = np.repeat(np.arange(nw), np.diff(struct.indptr))
+            slot_keys = rows_of_slot.astype(np.int64) * nw + struct.indices
+            entry_keys = r.astype(np.int64) * nw + c
+            slot = np.searchsorted(slot_keys, entry_keys)
+            cache = (nw, struct.indptr, struct.indices, slot)
+            self._csr_cache = cache
+        _, indptr, indices, slot = cache
+        vals = (np.bincount(slot, weights=data.real, minlength=indices.size)
+                + 1j * np.bincount(slot, weights=data.imag, minlength=indices.size))
+        return sp.csr_matrix((vals, indices, indptr), shape=(nw, nw))
 
     def eigvals_grid(self, kpts, dense=True):
         """Dense eigenvalues (sorted ascending) at each fractional k in ``kpts``.
@@ -126,10 +170,25 @@ class SparseHR:
     def hr_dict(self):
         """Real-space H(R) as ``{R_tuple: scipy.sparse.csr_matrix}`` — the natural
         sparse in-memory form for large systems (feed to your own solver, KPM,
-        pybinding, Kwant, ...). O(nnz)."""
+        pybinding, Kwant, ...). O(nnz).
+
+        Satisfies ``H(-R) == H(R)^dag``, so summing it reproduces :meth:`Hk`.
+
+        Both shells of a +-R pair must ACCUMULATE. The forward-only invariant is
+        per ENTRY ``(i, j, R)``, not per R-shell: ``(0,1,+x)`` and ``(1,0,-x)``
+        are different matrix elements, so both shells can legitimately be
+        populated (si 8, mgse 6, cu222 16 such shells; fcc Cu has 0). Assigning
+        ``out[R] = M`` here meant that visiting shell ``R`` deposited ``M^dag``
+        into ``out[-R]``, and visiting ``-R`` later overwrote it — whichever of
+        the pair came last kept its own block and destroyed the other's
+        conjugate. The result was a non-hermitian H(R) family whose sum missed
+        :meth:`Hk` by up to 3.9 eV on a 208-orbital cell, while fcc Cu — the
+        natural small metal to spot-check on — stayed exact.
+        """
         import scipy.sparse as sp
         nw = self.num_wann
         out = {}
+        zero = lambda: sp.csr_matrix((nw, nw), dtype=complex)   # noqa: E731
         keys = [tuple(int(x) for x in r) for r in self.Rs]
         by_R = {}
         for idx, R in enumerate(keys):
@@ -138,10 +197,10 @@ class SparseHR:
             idxs = np.asarray(idxs)
             M = sp.coo_matrix((self.vals[idxs], (self.rows[idxs], self.cols[idxs])),
                               shape=(nw, nw)).tocsr()
-            out[R] = M
+            out[R] = out.get(R, zero()) + M
             mR = tuple(-x for x in R)                      # implied H.c. at -R
-            out[mR] = out.get(mR, sp.csr_matrix((nw, nw))) + M.getH()
-        out[(0, 0, 0)] = out.get((0, 0, 0), sp.csr_matrix((nw, nw))) \
+            out[mR] = out.get(mR, zero()) + M.getH()
+        out[(0, 0, 0)] = out.get((0, 0, 0), zero()) \
             + sp.diags(self.on_site, format="csr")
         return out
 
@@ -165,22 +224,40 @@ class SparseHR:
         import tbmodels
         if uc is None:
             uc = self.cell
-        # Carry the per-orbital positions through (same convention as the dense
-        # build_hr_model_fast path), so as_tbmodels(npz) is faithful to
-        # tb_model.load(hdf5) — including position-dependent quantities like
+        # Carry the per-orbital positions through, so as_tbmodels(npz) is faithful
+        # to tb_model.load(hdf5) — including position-dependent quantities like
         # WannierBerri's Berry curvature. Fall back to the origin if geometry
         # wasn't recovered (eigenvalues are position-independent either way).
+        #
+        # SparseHR.positions are CARTESIAN (Angstrom); tbmodels' `pos` is
+        # "in reduced coordinates". These were handed over verbatim, so every
+        # Wannier centre was wrong — by up to 14.7 A on a 33 A cell. Eigenvalues are
+        # untouched by this (verified bit-identical), which is why band
+        # structures never showed it; what it breaks is everything that reads
+        # the centres: WannierBerri Berry curvature / AHC / SHC and any
+        # `convention=1` Hamiltonian.
+        #
+        # tbmodels wraps `pos` into [0, 1) at construction but does NOT shift hoppings added later with
+        # add_hop, so the centres are wrapped here and every hop's R is moved with its orbitals
+        # (tailwater._positions). Without this an atom stored at -2e-8 (rutile) put 8 of 68 centres on the
+        # far face and the position-gauge H(k) was off by 4.3 eV.
+        from ._positions import wrap_reduced, shift_R
         if self.positions is not None and len(self.positions) == self.num_wann:
-            pos = [[float(c) for c in p] for p in self.positions]
+            cart = np.asarray(self.positions, float)
+            if uc is not None:
+                tau = cart @ np.linalg.inv(np.asarray(uc, float))
+            else:
+                tau = cart                   # no cell: reduced == cartesian (identity)
         else:
-            pos = [[0.0, 0.0, 0.0]] * self.num_wann
+            tau = np.zeros((self.num_wann, 3))
+        pos, nsh = wrap_reduced(tau)
         m = tbmodels.Model(on_site=[float(x) for x in self.on_site], dim=3, occ=1,
                            pos=pos, uc=uc)
         for i, j, R, v in zip(self.rows.tolist(), self.cols.tolist(),
                               self.Rs.tolist(), self.vals.tolist()):
             if R == [0, 0, 0] and i == j:
                 continue                                  # on_site already set
-            m.add_hop(complex(v), int(i), int(j), tuple(R))
+            m.add_hop(complex(v), int(i), int(j), shift_R(R, nsh, i, j))
         return m
 
     def to_pb(self):
@@ -244,7 +321,12 @@ def _sparse_to_pybinding(sparse_hr, prim_vecs, orbital_positions):
                            float(sparse_hr.on_site[i])) for i in range(nw)])
     # SparseHR COO is already forward-only (one of each +/-R pair; R=0 diagonal
     # is on_site) — exactly what pybinding wants, since it auto-adds each H.c.
-    hops = [([int(R[0]), int(R[1]), int(R[2])], f"o{int(i)}", f"o{int(j)}",
+    # The R is NEGATED: pybinding's (R, o_i, o_j, v) places v between o_i at the
+    # origin and o_j in cell R, which is the opposite direction to the Wannier
+    # (i, j, R) convention Hk() uses, so passing R verbatim assembles H(-k).
+    # Same defect, same consequence as the kwant path: TRS-symmetric band
+    # energies are unaffected, eigenvector quantities flip sign.
+    hops = [([-int(R[0]), -int(R[1]), -int(R[2])], f"o{int(i)}", f"o{int(j)}",
              complex(v)) for i, j, R, v in zip(
                  sparse_hr.rows, sparse_hr.cols, sparse_hr.Rs, sparse_hr.vals)]
     lat.add_hoppings(*hops)
@@ -278,5 +360,13 @@ def _sparse_to_kwant(sparse_hr, prim_vecs):
         if R in seen or tuple(-x for x in R) in seen:
             continue
         seen.add(R)
-        syst[kwant.builder.HoppingKind(R, lat)] = M.toarray()
+        # H(R)^dagger, NOT H(R). kwant's HoppingKind(R) value is <site+R|H|site>,
+        # i.e. H(-R) in the Wannier convention, so handing it M built this system
+        # at H(-k): band ENERGIES look right on any time-reversal-symmetric model
+        # (our SOC models included), while every eigenvector quantity — Berry
+        # curvature, AHC/SHC, Chern number — comes out sign-flipped. The dense
+        # path (client._to_kwant_method) has always given H(+k); this makes the
+        # sparse path agree with it and with Hk(). Pinned by
+        # tests/test_kwant_convention.py on a TRS-breaking model.
+        syst[kwant.builder.HoppingKind(R, lat)] = M.toarray().conj().T
     return syst, lat

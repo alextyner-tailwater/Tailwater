@@ -1,10 +1,11 @@
-HTTP client + HDF5 loader
-=========================
+Low-level requests (tw_api_call)
+================================
 
-.. automodule:: tailwater.client
-   :members:
-      tw_api_call,
-      tb_model,
-      remaining_credits
-   :member-order: bysource
-   :show-inheritance:
+:class:`~tailwater.Client` is the recommended way to request Hamiltonians. ``tw_api_call`` is the lower-level function
+it builds on; it writes the service's output files to a folder and returns their paths.
+
+.. autofunction:: tailwater.client.tw_api_call
+
+.. autofunction:: tailwater.client.remaining_credits
+
+.. autofunction:: tailwater.client.tb_model

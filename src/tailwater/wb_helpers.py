@@ -357,7 +357,7 @@ def wb_system_with_spin(
         )
 
     # Build the base wb System from the tbmodels Hamiltonian.
-    sys_wb = wb.system.System_R.from_tbmodels(model, berry=berry)
+    sys_wb = wb_system_from_tbmodels(model, berry=berry)
 
     # Build and install the spin matrix at R=(0,0,0).
     SS_R0 = build_ss_r0(int(sys_wb.num_wann), pairs)
@@ -372,3 +372,20 @@ def wb_system_with_spin(
         )
 
     return sys_wb
+
+
+def wb_system_from_tbmodels(model, berry: bool = True):
+    """WannierBerri system from a tbmodels.Model across WannierBerri versions: ``System_R.from_tbmodels`` (>= 1.x /
+    26.x) or the older ``System_TBmodels`` class (0.1x)."""
+    import wannierberri as wb
+    sysmod = getattr(wb, "system", None)
+    R = getattr(sysmod, "System_R", None) if sysmod is not None else None
+    if R is not None and hasattr(R, "from_tbmodels"):
+        return R.from_tbmodels(model, berry=berry)
+    for owner in (wb, sysmod):
+        cls = getattr(owner, "System_TBmodels", None) if owner is not None else None
+        if cls is not None:
+            return cls(model, berry=berry)
+    raise ImportError(f"Unsupported wannierberri version {getattr(wb, '__version__', '?')}: no System_R.from_tbmodels "
+                      "or System_TBmodels.")
+

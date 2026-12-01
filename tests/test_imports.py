@@ -80,3 +80,29 @@ def test_constants():
     from tailwater import NUM_ELEMENTS, NeighBrs
     assert NUM_ELEMENTS == 109
     assert NeighBrs.shape == (17, 3)
+
+
+def test_no_numpy_apis_removed_in_numpy_2():
+    """np.trapz is gone from the newest NumPy (BulkDOS / local_dos crashed on it); integrate with
+    tailwater._compat.trapezoid, which picks np.trapezoid on NumPy >= 2 and np.trapz on 1.x."""
+    import pathlib
+    import re
+
+    import numpy as np
+
+    import tailwater
+    from tailwater._compat import trapezoid
+
+    src = pathlib.Path(tailwater.__file__).parent
+    removed = re.compile(r"\bnp\.(trapz|in1d|row_stack|product|cumproduct|alltrue|sometrue|asfarray|float_|complex_"
+                         r"|string_|unicode_|NaN|Inf|infty|round_)\b")
+    offenders = [f"{p.name}:{i + 1}" for p in sorted(src.glob("*.py")) if p.name != "_compat.py"
+                 for i, line in enumerate(p.read_text().splitlines()) if removed.search(line.split("#")[0])]
+    assert not offenders, offenders
+    assert trapezoid(np.ones(3), np.array([0.0, 1.0, 2.0])) == 2.0
+
+
+def test_cohp_exports():
+    from tailwater import cohp, CohpResult, Bond
+    assert callable(cohp)
+    assert CohpResult is not None and Bond is not None

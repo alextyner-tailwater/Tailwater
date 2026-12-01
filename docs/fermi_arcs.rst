@@ -43,17 +43,16 @@ For a slab with the surface normal along the c-axis:
 .. code-block:: python
 
     import numpy as np
-    from tailwater import tb_model, FermiArcMap
+    from tailwater import FermiArcMap
 
-    model = tb_model.load("wannier90_hr.hdf5")
-
+    # The sparse .npz the API returns works directly — no conversion, no slab.
     arc = FermiArcMap(
-        model,
+        "wannier90_hr.npz",
         surface=np.eye(3),      # 3x3 basis change — see "Choosing surface" below
         energy=0.0,             # 1 eV from E_F, or wherever the arcs live
         Nx=40, Ny=40,           # k-grid resolution
         thickness=6,            # number of unit cells in the slab
-        NN=5,                   # Lopez-Sancho iterations
+        NN=30,                  # MAX Lopez-Sancho iterations; exits when converged
         eps=0.005,              # imaginary broadening, eV
         device="cpu",
         n_jobs=-1,              # parallelize the (Nx*Ny) k-grid over CPU cores
@@ -76,15 +75,21 @@ Attribute                         What it shows
 ``figure_top``                    Raw spectral density of the **top** surface on the
                                   fractional ``(k_x, k_y)`` grid.
 ``figure_bottom``                 Same for the **bottom** surface.
-``figure_top_interpolated``       Top-surface map plotted in **Cartesian** ``(k_x,
-                                  k_y)`` coordinates with ``scipy.griddata`` smoothing.
-                                  This is the one to put in a paper.
+``figure_top_interpolated``       Top-surface map plotted in the **surface-BZ plane**
+                                  with ``scipy.griddata`` smoothing. This is the one to
+                                  put in a paper.
 ``figure_bottom_interpolated``    Same for the bottom surface.
 ``spectral_top``                  ``(Nx, Ny)`` numpy array of the raw spectral density.
 ``spectral_bottom``               Same for the bottom.
 ``kx_grid``, ``ky_grid``          ``(Nx,)`` / ``(Ny,)`` fractional k-grids.
-``pos_x``, ``pos_y``              ``(Nx*Ny,)`` Cartesian k-coordinates for each grid
-                                  point — used by the interpolated figures.
+``pos_x``, ``pos_y``              ``(Nx*Ny,)`` in-plane k-coordinates for each grid
+                                  point — used by the interpolated figures. These are
+                                  the projection onto an orthonormal basis of the plane
+                                  spanned by **b**\ :sub:`1`, **b**\ :sub:`2`, not the
+                                  Cartesian x/y of **k**: those two planes differ unless
+                                  **a**\ :sub:`3` is perpendicular to the surface, and
+                                  for an fcc primitive cell the Cartesian projection
+                                  collapses the whole grid onto a line.
 ================================  =====================================================
 
 Use the raw figures for quick checks; use the interpolated ones for
@@ -149,36 +154,53 @@ Lopez-Sancho recursions — perfectly parallel. See :doc:`performance`
 for the full story; for a typical ``Nx=Ny=40`` grid the speedup is
 4–8× on a desktop CPU.
 
-If you hit a memory error on a thick slab (high ``thickness``),
-lower ``chunk_size`` (default ``128``) — that controls how many
-k-grid points share a batched LAPACK call at a time. ``chunk_size=32``
-is a safe fallback.
+``thickness`` is a minimum, not a fixed value. Six is enough: the principal
+layer is two unit cells, and the recursion needs an on-site block (cells 2–3)
+plus a coupling block (cells 4–5). Anything larger works and returns
+**bit-identical** numbers, because those blocks come from the slab interior and
+do not depend on how much slab sits behind them — so there is nothing to
+converge here, and no reason to pay for a thicker one. Below six now raises.
+
+(Before 0.11.0 the coupling block was sliced as ``Ham[2*nw:4*nw, 4*nw:]``, which
+is only square at exactly six layers, so ``thickness=7``/``8``/``10`` raised a
+tensor-size error from inside the recursion. Fixed.)
+
+The 2-cell principal layer does carry a real assumption: Lopez-Sancho is exact
+only when nothing hops past the **adjacent** principal layer. If your model
+reaches three or more cells along the surface normal, those terms are dropped
+and you get a warning saying so. An fcc Cu cell does this, at about 0.5% of the
+largest matrix element.
+
+If you hit a memory error, lower ``chunk_size`` (default ``128``) — that
+controls how many k-grid points share a batched LAPACK call at a time.
+``chunk_size=32`` is a safe fallback.
 
 
 End-to-end example: Bi\ :sub:`2`\ Se\ :sub:`3` Dirac cone at the VBM
 --------------------------------------------------------------------
 
-Get a hr-model from the API, align the VBM to zero, then map the
-surface spectral function 30 meV above the VBM — where the Bi-Se
-topological surface state has visible hexagonal warping:
+Get a hr-model from the API and map the surface spectral function 30 meV above
+the VBM — where the Bi-Se topological surface state has visible hexagonal
+warping. Gapped output is already VBM-referenced, so no re-anchoring is needed:
 
 .. code-block:: python
 
     import numpy as np
     from pymatgen.core import Structure
-    from tailwater import tw_api_call, tb_model, align_to_vbm, FermiArcMap
+    from tailwater import tw_api_call, as_tbmodels, FermiArcMap
 
     structure = Structure.from_file("Bi2Se3.cif")
     paths = tw_api_call(structure, "user", "pw", "./out", "Bi2Se3")
 
-    model = tb_model.load(paths["hdf5"])
-    model = align_to_vbm(model)
+    # `paths["hdf5"]` only exists for small systems; as_tbmodels reads the
+    # sparse .npz that always comes back. The output is already VBM-referenced.
+    model = as_tbmodels(paths["npz"])
 
     arc = FermiArcMap(
         model, surface=np.eye(3),
         energy=0.030,                   # 30 meV above VBM
         Nx=60, Ny=60,
-        thickness=8, NN=8, eps=0.003,
+        thickness=6, NN=8, eps=0.003,   # thickness must be 6 (see the note below)
         n_jobs=-1,
     ).run()
 

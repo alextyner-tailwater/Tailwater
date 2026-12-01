@@ -45,7 +45,9 @@ import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
-import torch
+from ._compat import trapezoid
+
+from ._lazy import torch, no_grad as _lazy_no_grad   # torch only when a torch path runs
 
 import tbmodels
 import matplotlib.pyplot as plt
@@ -141,14 +143,18 @@ class BandStructureResult:
     k_labels:     List[str]          # label per node (matches k_node)
     eigenvalues:  np.ndarray         # [N_path, num_bands] band energies (eV)
     figure:       Figure
+    breaks:        List[int] = dataclasses.field(default_factory=list)  # node idx opening a new branch
+    sample_breaks: List[int] = dataclasses.field(default_factory=list)  # sample idx opening a new branch
 
     def as_dict(self) -> dict:
         return {
-            "k_vec":       self.k_vec,
-            "k_dist":      self.k_dist,
-            "k_node":      self.k_node,
-            "k_labels":    list(self.k_labels) if self.k_labels else [],
-            "eigenvalues": self.eigenvalues,
+            "k_vec":         self.k_vec,
+            "k_dist":        self.k_dist,
+            "k_node":        self.k_node,
+            "k_labels":      list(self.k_labels) if self.k_labels else [],
+            "eigenvalues":   self.eigenvalues,
+            "breaks":        list(self.breaks),
+            "sample_breaks": list(self.sample_breaks),
         }
 
 
@@ -156,18 +162,405 @@ class BandStructureResult:
 # MODEL LOADING + MANIPULATION  (private helpers)
 # =====================================================================
 
-def _load_model(model_or_path: Union[str, tbmodels.Model]) -> tbmodels.Model:
-    """Accept either a path to an HDF5 / Wannier90 file or a tbmodels.Model."""
+def _load_model(model_or_path) -> tbmodels.Model:
+    """Accept a tbmodels.Model, a SparseHR, or a path (str or Path) to an HDF5,
+    Wannier90 `_hr.dat`, or sparse `.npz` model.
+
+    The API's default output is a sparse `.npz`, so rejecting it here forced
+    every DOS caller to know about `as_tbmodels` first; the conversion is one
+    line and belongs on this side.
+    """
     if isinstance(model_or_path, tbmodels.Model):
         return model_or_path
-    if isinstance(model_or_path, str):
-        if not os.path.isfile(model_or_path):
-            raise FileNotFoundError(f"Tight-binding file not found: {model_or_path!r}")
-        # tbmodels supports HDF5 directly via the class method.
-        return tbmodels.Model.from_hdf5_file(model_or_path)
+    # SparseHR (duck-typed to avoid a circular import at module load)
+    if hasattr(model_or_path, "to_tbmodels") and hasattr(model_or_path, "num_wann"):
+        cell = getattr(model_or_path, "cell", None)
+        return model_or_path.to_tbmodels(uc=cell) if cell is not None \
+            else model_or_path.to_tbmodels()
+    if isinstance(model_or_path, (str, os.PathLike)):
+        path = os.fspath(model_or_path)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Tight-binding file not found: {path!r}")
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".npz":
+            from .sparse import SparseHR
+            shr = SparseHR.load(path)
+            return shr.to_tbmodels(uc=shr.cell) if shr.cell is not None else shr.to_tbmodels()
+        if ext in (".dat", ".txt") or "_hr" in os.path.basename(path).lower():
+            from .convert import as_tbmodels
+            return as_tbmodels(path)
+        return tbmodels.Model.from_hdf5_file(path)
     raise TypeError(
-        f"`model_or_path` must be a str path or tbmodels.Model, got {type(model_or_path).__name__}"
+        "`model_or_path` must be a tbmodels.Model, a SparseHR, or a path to an "
+        f".hdf5 / .npz / _hr.dat model; got {type(model_or_path).__name__}"
     )
+
+
+class _HSource:
+    """Uniform access to H(k) that keeps a sparse model sparse.
+
+    The API returns a dense HDF5 only for small systems; anything sizeable comes
+    back as a sparse `wannier90_hr.npz`, so the analysis path must treat sparse
+    as the native format rather than as something to convert. `to_tbmodels`
+    builds a DENSE block per R-vector (measured 2.1 s at 208 orbitals, minutes at
+    1664), which defeats the point of the sparse output — `SparseHR.Hk` is ~15 ms
+    and hands back CSR, exactly what Lanczos and the Chebyshev recursion want.
+
+    A tbmodels.Model still works and is passed through untouched.
+    """
+
+    def __init__(self, model_or_path):
+        self.shr = None
+        self.model = None
+        if isinstance(model_or_path, (str, os.PathLike)) and \
+                os.path.splitext(os.fspath(model_or_path))[1].lower() == ".npz":
+            from .sparse import SparseHR
+            self.shr = SparseHR.load(os.fspath(model_or_path))
+        elif hasattr(model_or_path, "Hk") and hasattr(model_or_path, "num_wann"):
+            self.shr = model_or_path
+        else:
+            self.model = _load_model(model_or_path)
+
+    @property
+    def is_sparse(self) -> bool:
+        return self.shr is not None
+
+    @property
+    def size(self) -> int:
+        return int(self.shr.num_wann) if self.is_sparse else int(self.model.size)
+
+    @property
+    def uc(self):
+        """Real-space lattice (3x3) or None."""
+        if self.is_sparse:
+            return getattr(self.shr, "cell", None)
+        return getattr(self.model, "uc", None)
+
+    def hk(self, k, dense: bool = False):
+        """Hermitised H(k): CSR unless `dense`."""
+        if self.is_sparse:
+            H = self.shr.Hk(np.asarray(k, dtype=float))
+            if dense:
+                H = np.asarray(H.toarray() if hasattr(H, "toarray") else H)
+                return 0.5 * (H + H.conj().T)
+            return 0.5 * (H + H.getH())
+        H = self.model.hamilton(k=k)
+        if dense:
+            H = np.asarray(H)
+            return 0.5 * (H + H.conj().T)
+        H = sp.csr_matrix(H)
+        return 0.5 * (H + H.getH())
+
+    def eigvals(self, k) -> np.ndarray:
+        """Ascending eigenvalues at one k."""
+        if self.is_sparse:
+            return np.linalg.eigvalsh(self.hk(k, dense=True))
+        return np.asarray(self.model.eigenval(k=np.asarray(k, dtype=float)))
+
+
+def _broaden_grid(energies, sigma, oversample: int = 8):
+    """(lo, dE, centres) for the fine internal grid `broaden` bins onto.
+
+    At least `oversample` bins per sigma, extended 6 sigma past the requested
+    window so states just outside still contribute their tails inward.
+    """
+    E = np.asarray(energies, dtype=float)
+    lo, hi = float(E[0]) - 6 * sigma, float(E[-1]) + 6 * sigma
+    n_fine = int(max(len(E), np.ceil((hi - lo) / (sigma / oversample))))
+    dE = (hi - lo) / n_fine
+    return lo, dE, lo + (np.arange(n_fine) + 0.5) * dE
+
+
+def _deposit(hist, values, weights, lo, dE):
+    """Add `values` to `hist` by linear (cloud-in-cell) deposit, in place.
+
+    Splitting each value between its two nearest bin centres keeps its centroid
+    exact. Nearest-bin binning instead displaces it by up to half a bin, which
+    on a flat (delta-like) band dominates the error: it cost 1.4% of the peak
+    height on MgSe's semicore band before this.
+    """
+    n = hist.size
+    x = (np.asarray(values, dtype=float).ravel() - lo) / dE - 0.5
+    i0 = np.floor(x).astype(np.intp)
+    frac = x - i0
+    w = (np.ones(x.size) if weights is None
+         else np.asarray(weights, dtype=float).ravel())
+    for idx, wt in ((i0, w * (1.0 - frac)), (i0 + 1, w * frac)):
+        m = (idx >= 0) & (idx < n)
+        if m.any():
+            hist += np.bincount(idx[m], weights=wt[m], minlength=n)
+    return hist
+
+
+def _broaden_hist(hist, dE, centres, energies, sigma):
+    """Convolve a `_deposit`-filled histogram to Gaussian sigma and resample."""
+    from scipy.ndimage import gaussian_filter1d
+    # The CIC deposit is itself a triangle of base 2*dE, variance dE^2/6; take
+    # that out of the filter so the total width is exactly sigma.
+    s = np.sqrt(max(sigma ** 2 - dE ** 2 / 6.0, (0.25 * dE) ** 2)) / dE
+    dens = gaussian_filter1d(hist.astype(float), s, mode="constant") / dE
+    return np.interp(energies, centres, dens)
+
+
+def broaden(values, energies, sigma, weights=None, oversample: int = 8):
+    """Gaussian-broadened histogram of `values` onto `energies`.
+
+    Equivalent to summing a Gaussian per value, but binned onto a fine internal
+    grid and convolved once — measured 348x faster than the outer product at
+    4000 energies x 208 bands x 64 k, which was over half the cost of the exact
+    DOS path. Agrees with the outer product to ~0.1% of the peak height.
+    """
+    lo, dE, centres = _broaden_grid(energies, sigma, oversample)
+    hist = np.zeros(centres.size)
+    _deposit(hist, values, weights, lo, dE)
+    return _broaden_hist(hist, dE, centres, energies, sigma)
+
+
+# ---------------------------------------------------------------------
+# Linear tetrahedron method (Lehmann & Taut 1972; Blochl, Jepsen &
+# Andersen, PRB 49, 16223 (1994), Appendix A)
+# ---------------------------------------------------------------------
+
+_TETRA_ETA = 1e-4      # ignore an interval thinner than this many energy steps
+
+
+def _tetra_corners(lattice=None, mesh=None):
+    """[6, 4, 3] corner offsets of the 6 tetrahedra that fill one mesh microcell.
+
+    The six share a body diagonal, and each is the path from one end of that
+    diagonal to the other taking the three axis steps in a different order.
+    Which diagonal matters: the SHORTEST one in reciprocal space gives the
+    best-conditioned tetrahedra (the linear interpolation error grows with the
+    longest edge), so pick it from the reciprocal metric when the lattice is
+    known, and fall back to (1,1,1) when it is not.
+    """
+    import itertools
+    diag = (1, 1, 1)
+    if lattice is not None and mesh is not None:
+        try:
+            rec = 2.0 * np.pi * np.linalg.inv(np.asarray(lattice, dtype=float)).T
+            step = rec / np.asarray(mesh, dtype=float)[:, None]
+            diag = min([(1, 1, 1), (1, 1, -1), (1, -1, 1), (-1, 1, 1)],
+                       key=lambda d: np.linalg.norm(np.asarray(d, dtype=float) @ step))
+        except np.linalg.LinAlgError:
+            pass
+    base = np.array([0 if d > 0 else 1 for d in diag], dtype=int)
+    step = np.asarray(diag, dtype=int)
+    tets = []
+    for perm in itertools.permutations(range(3)):
+        v, corners = base.copy(), [base.copy()]
+        for ax in perm:
+            v = v.copy()
+            v[ax] += step[ax]
+            corners.append(v.copy())
+        tets.append(np.stack(corners))
+    return np.stack(tets)
+
+
+def _tetra_accumulate(e, gw, V, x0, dE, nx, ng, acc):
+    """Add one batch of tetrahedra to the INTEGRATED-DOS accumulators.
+
+    `e` is [M, 4] sorted corner energies, `acc` is [4, nx+1, ng] holding the
+    coefficients of 1, x, x^2, x^3 for n(x), the number of states below x.
+
+    Accumulating n and differencing it — rather than sampling D(E) pointwise —
+    is what makes the states exactly conserved: the bin values telescope, so a
+    feature far sharper than the grid still deposits its full weight into one
+    bin instead of falling between samples.
+    """
+    e1, e2, e3, e4 = e[:, 0], e[:, 1], e[:, 2], e[:, 3]
+    # First bin edge at or above each corner energy. Exact: an indicator on a
+    # grid has a well-defined switch-on index.
+    j = np.clip(np.ceil((e - x0) / dE).astype(np.int64), 0, nx)
+
+    e21, e31, e41 = e2 - e1, e3 - e1, e4 - e1
+    e32, e42, e43 = e3 - e2, e4 - e2, e4 - e3
+    tiny = 1e-12
+    safe = lambda x: np.where(np.abs(x) < tiny, tiny, x)      # noqa: E731
+    s21, s31, s41 = safe(e21), safe(e31), safe(e41)
+    s32, s42, s43 = safe(e32), safe(e42), safe(e43)
+
+    A = V / (s21 * s31 * s41)
+    F = V / (s31 * s41)
+    G = (e31 + e42) / (s32 * s42)
+    B = V / (s41 * s42 * s43)
+    pieces = (
+        # n = A (x - e1)^3
+        (0, 1, e21, (-A * e1 ** 3, 3.0 * A * e1 ** 2, -3.0 * A * e1, A)),
+        # n = F [e21^2 + 3 e21 u + 3 u^2 - G u^3],  u = x - e2
+        (1, 2, e32, (F * (e21 ** 2 - 3.0 * e21 * e2 + 3.0 * e2 ** 2 + G * e2 ** 3),
+                     F * (3.0 * e21 - 6.0 * e2 - 3.0 * G * e2 ** 2),
+                     F * (3.0 + 3.0 * G * e2), -F * G)),
+        # n = V - B (e4 - x)^3
+        (2, 3, e43, (V - B * e4 ** 3, 3.0 * B * e4 ** 2, -3.0 * B * e4, B)),
+    )
+
+    def _scatter(mask, lo_i, hi_i, masked_coefs, targets):
+        """Switch `masked_coefs` on at edge j[lo_i] and off at j[hi_i]."""
+        idx = np.concatenate([j[mask, lo_i], j[mask, hi_i]])
+        for g in range(ng):
+            gv = 1.0 if gw is None else gw[mask, g]
+            for coef, target in zip(masked_coefs, targets):
+                v = coef * gv
+                target[:, g] += np.bincount(idx, weights=np.concatenate([v, -v]),
+                                            minlength=nx + 1)
+
+    # Each piece switches on at its first bin edge and off at the next one's, so
+    # a cumulative sum reproduces the piecewise cubic. Pieces containing no bin
+    # edge are skipped outright rather than added and cancelled: a
+    # near-degenerate tetrahedron carries enormous coefficients on an interval
+    # nothing can see, and letting those in would destroy the significant digits
+    # of every other tetrahedron in the accumulator.
+    for p, (lo_i, hi_i, wdt, coefs) in enumerate(pieces):
+        vis = (j[:, lo_i] < j[:, hi_i]) & (wdt > tiny)
+        if not vis.any():
+            continue
+        # A piece at least one bin wide is safe to expand into global monomials.
+        fat = vis & (wdt >= dE)
+        if fat.any():
+            _scatter(fat, lo_i, hi_i, [c[fat] for c in coefs], acc)
+        # A thinner one holds exactly one bin edge (it is shorter than the
+        # spacing), and expanding its cubic would be catastrophic — the
+        # coefficients go as 1/width^3 while the value stays of order V. Evaluate
+        # n at that single edge in FACTORED form, where every ratio is <= 1, and
+        # add it as a constant. Exact, and unconditionally stable.
+        thin = vis & ~fat
+        if thin.any():
+            xj = x0 + dE * j[thin, lo_i]
+            if p == 0:
+                u = xj - e1[thin]
+                nval = V * (u / s21[thin]) * (u / s31[thin]) * (u / s41[thin])
+            elif p == 1:
+                u = xj - e2[thin]
+                nval = F[thin] * (e21[thin] ** 2 + 3.0 * e21[thin] * u + 3.0 * u ** 2
+                                  - (e31[thin] + e42[thin]) * (u / s32[thin])
+                                  * u * (u / s42[thin]))
+            else:
+                u = e4[thin] - xj
+                nval = V - V * (u / s41[thin]) * (u / s42[thin]) * (u / s43[thin])
+            _scatter(thin, lo_i, hi_i, (nval,), acc[:1])
+
+    # Above the top corner every tetrahedron contributes its full weight. This
+    # also covers the fully degenerate case (all four corners in one bin, so all
+    # three pieces are invisible): the step lands in a single bin, which is the
+    # correct rendering of a flat band at this resolution.
+    for g in range(ng):
+        v = np.full(e1.shape, V) if gw is None else V * gw[:, g]
+        acc[0][:, g] += np.bincount(j[:, 3], weights=v, minlength=nx + 1)
+
+
+def tetrahedron_dos(eigs, energies, weights=None, lattice=None, max_block: int = 4_000_000):
+    """DOS by the linear tetrahedron method, in states/eV per cell.
+
+    The mesh microcells are each split into six tetrahedra, the band energies are
+    interpolated linearly inside each, and the resulting piecewise-quadratic DOS
+    is summed analytically. Unlike Gaussian smearing this has **no broadening
+    parameter**: a gap stays exactly empty, van Hove singularities keep their
+    shape, and the k-convergence is far faster — the error is O(1/N_k^2) rather
+    than the smearing's O(sigma^2).
+
+    Parameters
+    ----------
+    eigs : ndarray
+        Eigenvalues of shape ``[n1, n2, n3, nband]`` on a Gamma-centred mesh in
+        ``indexing="ij"`` order. The mesh must have at least 2 points in every
+        direction.
+    energies : ndarray
+        Uniform output grid.
+    weights : ndarray, optional
+        Projection weights of shape ``[n1, n2, n3, nband, ngroup]`` for a partial
+        DOS. Each tetrahedron is weighted by the mean over its four corners,
+        which keeps the sum rule exact when the groups partition the orbitals.
+    lattice : ndarray, optional
+        Real-space 3x3 lattice, used only to pick the best body diagonal.
+
+    Returns
+    -------
+    ndarray
+        ``[nE]``, or ``[nE, ngroup]`` when ``weights`` is given.
+    """
+    eigs = np.asarray(eigs, dtype=float)
+    if eigs.ndim != 4:
+        raise ValueError(f"eigs must be [n1, n2, n3, nband]; got {eigs.shape}")
+    n1, n2, n3, nb = eigs.shape
+    if min(n1, n2, n3) < 2:
+        raise ValueError(
+            f"the tetrahedron method needs at least 2 k-points in every direction "
+            f"(got {n1}x{n2}x{n3}) — a collapsed direction has no dispersion to "
+            f"interpolate. Use Gaussian smearing for this mesh.")
+    E = np.asarray(energies, dtype=float)
+    nE = E.size
+    dE = float((E[-1] - E[0]) / (nE - 1))
+    has_w = weights is not None
+    if has_w:
+        weights = np.asarray(weights, dtype=float)
+        if weights.ndim != 5 or weights.shape[:4] != eigs.shape:
+            raise ValueError(f"weights must be [n1, n2, n3, nband, ngroup] matching "
+                             f"eigs {eigs.shape}; got {weights.shape}")
+    ng = weights.shape[4] if has_w else 1
+
+    tets = _tetra_corners(lattice, (n1, n2, n3))
+    V = 1.0 / (6.0 * n1 * n2 * n3)          # volume fraction of one tetrahedron
+    # n(x) is accumulated on the BIN EDGES straddling each output energy, then
+    # differenced, so every bin value is the true average of D over that bin.
+    nx = nE + 1
+    # Measure energies from the middle of the SPECTRUM (not of the window): the
+    # cubics are only ever evaluated where a band lives, so this is what bounds
+    # the x^3 term. It matters on these models — Cu's semicore states put the
+    # spectrum 146 eV wide.
+    centre = 0.5 * (float(eigs.min()) + float(eigs.max()))
+    x0 = float(E[0]) - 0.5 * dE - centre
+    acc = np.zeros((4, nx + 1, ng))
+    I, J, K = np.meshgrid(np.arange(n1), np.arange(n2), np.arange(n3), indexing="ij")
+
+    blk = max(1, int(max_block // max(1, n1 * n2 * n3)))
+    for b0 in range(0, nb, blk):
+        eb = eigs[:, :, :, b0:b0 + blk] - centre
+        wb = weights[:, :, :, b0:b0 + blk] if has_w else None
+        for t in range(6):
+            gi = [((I + o[0]) % n1, (J + o[1]) % n2, (K + o[2]) % n3) for o in tets[t]]
+            e = np.sort(np.stack([eb[g] for g in gi], axis=-1), axis=-1).reshape(-1, 4)
+            # The corner mean is order-independent, so the weights need no sorting.
+            gw = None if not has_w else \
+                np.mean(np.stack([wb[g] for g in gi], axis=0), axis=0).reshape(-1, ng)
+            _tetra_accumulate(e, gw, V, x0, dE, nx, ng, acc)
+
+    x = x0 + dE * np.arange(nx)
+    co = [np.cumsum(acc[i, :nx], axis=0) for i in range(4)]
+    n_below = (co[0] + co[1] * x[:, None] + co[2] * (x ** 2)[:, None]
+               + co[3] * (x ** 3)[:, None])
+    dos = np.diff(n_below, axis=0) / dE
+    np.maximum(dos, 0.0, out=dos)
+    return dos if has_w else dos[:, 0]
+
+
+def spectral_bounds(src: "_HSource", ks, n_sample: int = 8):
+    """(a, b, lo, hi): half-width, centre and the extremal eigenvalues over a mesh.
+
+    A tight `a` is what buys KPM resolution, but UNDERestimating it is fatal: any
+    eigenvalue outside [-1, 1] after rescaling makes the Chebyshev series diverge
+    exponentially (observed as a 1e95 "DOS"). So scan every k-point whenever that
+    is cheap, and only sample for big matrices — where the usual KPM case is
+    Gamma-only anyway, so there is nothing to miss.
+    """
+    small = src.size <= 512
+    idx = (np.arange(len(ks)) if small
+           else np.unique(np.linspace(0, len(ks) - 1, min(n_sample, len(ks))).astype(int)))
+    lo, hi = np.inf, -np.inf
+    for i in idx:
+        H = src.hk(ks[i], dense=small)
+        if small:
+            w = np.linalg.eigvalsh(H)
+            lo, hi = min(lo, w[0]), max(hi, w[-1])
+        else:
+            lo = min(lo, float(spla.eigsh(H, k=1, which="SA",
+                                          return_eigenvectors=False)[0]))
+            hi = max(hi, float(spla.eigsh(H, k=1, which="LA",
+                                          return_eigenvectors=False)[0]))
+    # Pad more when the bounds came from a sample, since an unsampled k may
+    # reach slightly further than anything we measured.
+    pad = (0.02 if small else 0.08) * (hi - lo) + 0.25
+    return (hi - lo) / 2 + pad, (hi + lo) / 2, lo, hi
 
 
 # =====================================================================
@@ -184,6 +577,8 @@ def _load_model(model_or_path: Union[str, tbmodels.Model]) -> tbmodels.Model:
 def compute_band_edges(
     model_or_path: Union[str, tbmodels.Model],
     k_mesh: Tuple[int, int, int] = (4, 4, 4),
+    n_occ: Optional[int] = None,
+    ref_tol: float = 1e-5,
 ) -> dict:
     """Locate VBM / CBM / gap on a uniform Monkhorst-Pack k-mesh.
 
@@ -192,19 +587,41 @@ def compute_band_edges(
     ``k_mesh[0] x k_mesh[1] x k_mesh[2]`` uniform grid in fractional
     reciprocal coordinates, then takes:
 
-      * VBM = the negative eigenvalue closest to zero  (max of e < 0)
-      * CBM = the positive eigenvalue closest to zero  (min of e > 0)
+      * VBM = the highest eigenvalue at or below the reference (e <= ref_tol)
+      * CBM = the lowest eigenvalue above it
       * gap = CBM - VBM
       * is_metal = (gap <= 0)  — i.e. bands overlap E=0 across the mesh
 
+    **Pass ``n_occ`` whenever the zero may not lie inside the gap.** The rule
+    above reads the two states bracketing the reference, which is only the band
+    gap if the reference sits in it. Served output is VBM-referenced, so the zero
+    sits ON the valence edge; and on a model whose zero falls inside the valence
+    manifold the rule happily returns a gap between two *valence* states (a Si
+    model here: 0.60 eV by this rule, 0.34 eV by band index). With ``n_occ`` the
+    edges are taken at the band-index boundary, which is right wherever the zero
+    lands — the same definition :func:`tailwater.fermi.fermi_from_Hk` uses.
+
+    On a metal a finite mesh almost never samples the exact crossing, so a small
+    spurious gap survives and shrinks only slowly with mesh density (bulk Sb:
+    0.24 eV at 4^3, 0.02 eV at 12^3). Treat gaps below ~0.1 eV as metallic
+    rather than trusting ``is_metal`` from a coarse mesh.
+
     Parameters
     ----------
-    model_or_path : str | tbmodels.Model
-        Path to the HDF5 hr-model the API produced, or a tbmodels.Model
-        already in memory.
+    model_or_path : SparseHR | str | pathlib.Path | tbmodels.Model
+        A sparse ``.npz`` / ``SparseHR`` is used natively (no densification);
+        an HDF5 path or an in-memory tbmodels.Model also work.
     k_mesh : (int, int, int)
         Grid density. Default (4, 4, 4) — denser meshes catch the VBM/CBM
         at off-symmetry k more accurately at small extra cost.
+    n_occ : int, optional
+        Number of occupied bands. When given, the gap is taken between band
+        ``n_occ-1`` and band ``n_occ`` and the tolerance below is unused.
+    ref_tol : float, default 1e-5
+        Eigenvalues within this of the reference count as occupied. Without it,
+        a VBM sitting exactly at zero has half its degenerate partners land
+        microscopically above it and be read as conduction states, which
+        collapses the gap (measured: 2.29 eV -> 0.001 eV on MgSe).
 
     Returns
     -------
@@ -212,17 +629,34 @@ def compute_band_edges(
     is_metal which is bool; vbm/cbm/gap may be None in degenerate cases
     where the spectrum has no eigenvalues on one side of zero).
     """
-    model = _load_model(model_or_path)
+    src = _HSource(model_or_path)          # sparse .npz / SparseHR stay sparse
     nx, ny, nz = map(int, k_mesh)
-    eigs = []
+    rows = []
     for i in range(nx):
         for j in range(ny):
             for k in range(nz):
                 kpt = np.array([i / nx, j / ny, k / nz])
-                eigs.append(np.asarray(model.eigenval(k=kpt)))
-    eigs = np.concatenate(eigs)
-    neg = eigs[eigs < 0.0]
-    pos = eigs[eigs > 0.0]
+                rows.append(np.sort(src.eigvals(kpt)))
+    per_k = np.array(rows)                 # [nk, nbands], ascending
+
+    if n_occ is not None:
+        # Band-index boundary: the only definition that survives the zero
+        # sitting exactly ON an edge (see below).
+        n_occ = int(n_occ)
+        vbm = float(per_k[:, n_occ - 1].max())
+        cbm = float(per_k[:, n_occ].min())
+        gap = cbm - vbm
+        return {"vbm": vbm, "cbm": cbm, "gap": max(gap, 0.0), "is_metal": gap <= 0.0}
+
+    # Split about the reference WITH a tolerance. A strict sign test breaks
+    # exactly when the zero coincides with a band edge — which is precisely what
+    # `align_to_vbm` produces: after alignment the VBM sits at 0 +/- 1e-14, half
+    # its degenerate partners land microscopically above zero, and "lowest state
+    # above zero" returns a VALENCE state, collapsing a 2.29 eV gap to 0.001 eV.
+    # Anything within ref_tol of the reference counts as occupied.
+    eigs = per_k.ravel()
+    neg = eigs[eigs <= ref_tol]
+    pos = eigs[eigs > ref_tol]
     if neg.size == 0 and pos.size == 0:
         return {"vbm": 0.0, "cbm": 0.0, "gap": 0.0, "is_metal": True}
     if neg.size == 0:
@@ -274,12 +708,26 @@ def align_to_vbm(
 
     Returns
     -------
-    tbmodels.Model
-        A deep copy of the input model with its (0,0,0) hop block adjusted
-        by ``shift * I`` so every eigenvalue at every k is offset by
-        ``shift = -VBM``. The input model is not mutated.
+    SparseHR | tbmodels.Model
+        A deep copy of the input, of the SAME type, shifted so every eigenvalue
+        at every k moves by ``shift = -VBM``. The input is not mutated. For a
+        tbmodels model the shift goes into the (0,0,0) hop block at half
+        strength (that block is counted twice — see the implementation note); a
+        ``SparseHR`` keeps its R=0 diagonal in ``on_site``, which is added once,
+        so there the shift is applied directly.
+
+    Notes
+    -----
+    **Usually unnecessary.** Gapped systems are served VBM-referenced already,
+    so the zero is where this function would put it. It remains useful for
+    re-anchoring a model from another source, or with an explicit
+    ``fermi_level=`` taken from your own DFT run.
     """
-    model = _load_model(model_or_path)
+    # A sparse model is shifted and returned AS SparseHR — converting it to
+    # tbmodels just to add a constant to the diagonal would densify a block per
+    # R-vector and hand back a type the caller did not pass in.
+    src = _HSource(model_or_path)
+    model = src.shr if src.is_sparse else src.model
 
     if fermi_level is not None:
         shift = -float(fermi_level)
@@ -320,6 +768,13 @@ def align_to_vbm(
     # an eigenvalue shift of exactly `shift`, we add 0.5*shift*I instead.
     # (Empirically verified — see align_to_vbm tests; std of the per-band
     # diff across a random k is < 1e-13 when this factor is correct.)
+    if src.is_sparse:
+        # SparseHR keeps the R=0 diagonal in `on_site` and adds it to H(k)
+        # exactly once, so the shift applies directly — no 0.5 factor here.
+        new_shr = copy.deepcopy(model)
+        new_shr.on_site = np.asarray(new_shr.on_site) + shift
+        return new_shr
+
     new_model = copy.deepcopy(model)
     n = new_model.size
     delta = 0.5 * shift
@@ -432,6 +887,177 @@ def _remove_periodicity(periodic_model: tbmodels.Model,
     )
 
 
+def _check_principal_layer(max_perp: int, thickness: int) -> None:
+    """Validate the 2-cell principal layer the Lopez-Sancho classes assume.
+
+    They read the on-site block from slab cells 2-3 and the coupling from cells
+    2-3 to 4-5, so the slab needs at least 6 cells, and the decimation is only
+    exact if no hopping reaches past the adjacent principal layer (|R_perp| <= 2).
+    """
+    if thickness < 6:
+        raise ValueError(
+            f"thickness={thickness} is too thin: the principal layer is 2 unit "
+            f"cells and the recursion needs an on-site block (cells 2-3) plus a "
+            f"coupling block (cells 4-5), i.e. at least 6.")
+    rz = int(max_perp)
+    if rz > 2:
+        warnings.warn(
+            f"this model hops {rz} cells along the surface normal, but the "
+            f"principal layer is 2 cells, so Lopez-Sancho's block-tridiagonal "
+            f"assumption does not hold and the |R_perp|>2 terms are dropped. "
+            f"The surface spectral density will be slightly off. Re-export with "
+            f"a shorter R-cutoff along that axis, or treat the result as "
+            f"approximate.", RuntimeWarning, stacklevel=3)
+
+
+def _sparse_hr_or_none(model_or_path):
+    """The input as a SparseHR if it is one (or an `.npz` path), else None."""
+    from .sparse import SparseHR
+    if isinstance(model_or_path, SparseHR):
+        return model_or_path
+    if isinstance(model_or_path, (str, os.PathLike)) and \
+            os.path.splitext(os.fspath(model_or_path))[1].lower() == ".npz":
+        return SparseHR.load(os.fspath(model_or_path))
+    if hasattr(model_or_path, "Hk") and hasattr(model_or_path, "num_wann") \
+            and not isinstance(model_or_path, tbmodels.Model):
+        return model_or_path
+    return None
+
+
+def _sub_cell_offsets(M):
+    """The |det M| old-cell translations tiling one reoriented cell, in the same
+    order `_reorient_model` uses — so the orbital indexing matches exactly."""
+    import itertools
+    dim = M.shape[0]
+    vol = int(round(abs(np.linalg.det(M))))
+    if vol == 0:
+        raise ValueError("surface matrix has determinant 0")
+    M_inv = np.linalg.inv(M)
+    corners_old = np.array(list(itertools.product([0, 1], repeat=dim))) @ M
+    lo = np.floor(corners_old.min(axis=0)).astype(int)
+    hi = np.ceil(corners_old.max(axis=0)).astype(int)
+    offs = [np.asarray(o, dtype=int)
+            for o in itertools.product(*[range(lo[i], hi[i] + 1) for i in range(dim)])
+            if np.all((np.round(np.asarray(o) @ M_inv * 1e7) / 1e7 >= 0)
+                      & (np.round(np.asarray(o) @ M_inv * 1e7) / 1e7 < 1))]
+    if len(offs) != vol:
+        raise RuntimeError(f"surface matrix maps {len(offs)} sub-cells, expected {vol}")
+    return offs, M_inv, vol
+
+
+class _SparseLayerBlocks:
+    """Lopez-Sancho layer blocks straight from a bulk `SparseHR`.
+
+    The tbmodels route to the same numbers is: convert the sparse model, reorient
+    it, build a `thickness`-cell supercell, cut the periodicity, then call
+    `hamilton(k)` — which materialises a dense (thickness*nw)^2 matrix per
+    k-point and keeps two 2nw-square blocks of it. At 208 orbitals that is a
+    25 MB dense build per k to retain 1.4 MB, behind a 2.2 s one-off conversion.
+
+    None of it is necessary. The blocks are partial Fourier sums of the BULK
+    H(R) at fixed perpendicular index,
+
+        h_n(k_par) = sum_{R : R_perp = n} H(R) exp(2*pi*i k_par . R_par)
+
+    so for a principal layer of L cells,
+
+        H00[a, b] = h_(b-a)          H01[a, b] = h_(L+b-a)
+
+    which is O(nnz) per k with no supercell and no dense intermediate. Measured
+    4.4x faster per k-point at 208 orbitals and 41x on setup, and it agrees with
+    the tbmodels path to ~1e-15 eV on a 113 eV Hamiltonian — for the identity
+    surface and for cell-enlarging matrices (det 2 and 3) alike.
+    """
+
+    def __init__(self, shr, surface=np.eye(3), n_layers: int = 2):
+        M = np.asarray(surface).astype(int)
+        offs, M_inv, vol = _sub_cell_offsets(M)
+        idx_of = {tuple(o): i for i, o in enumerate(offs)}
+        nw0 = int(shr.num_wann)
+
+        # SparseHR keeps one of each +-R pair: `Hk` places every stored hop at
+        # (i, j) and its conjugate at (j, i) with R -> -R, and puts `on_site` on
+        # the R=0 diagonal. Reproduce exactly that, or the reoriented model is
+        # silently non-Hermitian.
+        r, c = np.asarray(shr.rows), np.asarray(shr.cols)
+        R, v = np.asarray(shr.Rs, dtype=int), np.asarray(shr.vals)
+        diag = np.arange(nw0)
+        r0 = np.concatenate([r, c, diag])
+        c0 = np.concatenate([c, r, diag])
+        R0 = np.concatenate([R, -R, np.zeros((nw0, 3), dtype=int)])
+        v0 = np.concatenate([v, np.conj(v), np.asarray(shr.on_site, dtype=complex)])
+
+        rows, cols, Rs, vals = [], [], [], []
+        for uc1 in offs:                       # one pass per sub-cell
+            s1 = idx_of[tuple(uc1)] * nw0
+            full_uc2 = uc1[None, :] + R0
+            f2 = np.round(full_uc2 @ M_inv * 1e7) / 1e7
+            newR = np.floor(f2).astype(int)
+            uc2 = np.round(full_uc2 - newR @ M).astype(int)
+            s2 = np.fromiter((idx_of[tuple(u)] for u in uc2), dtype=int,
+                             count=len(uc2)) * nw0
+            rows.append(s1 + r0)
+            cols.append(s2 + c0)
+            Rs.append(newR)
+            vals.append(v0)
+        rows = np.concatenate(rows)
+        cols = np.concatenate(cols)
+        Rs = np.concatenate(Rs)
+        vals = np.concatenate(vals)
+
+        self.nw = nw0 * vol
+        self.n_layers = int(n_layers)
+        self.max_perp = int(np.abs(Rs[:, 2]).max()) if len(Rs) else 0
+        self.uc = M @ np.asarray(shr.cell) if getattr(shr, "cell", None) is not None \
+            else None
+        # Bucket by perpendicular index once; each bucket is then a flat scatter.
+        self._by_n = {}
+        for n in range(0, self.max_perp + 1):
+            sel = Rs[:, 2] == n
+            if sel.any():
+                self._by_n[n] = (rows[sel].astype(np.int64) * self.nw + cols[sel],
+                                 Rs[sel][:, :2], vals[sel])
+
+    def _h_n(self, n, k_par):
+        nw = self.nw
+        if n < 0:
+            return self._h_n(-n, k_par).conj().T          # h_{-n} = h_n^dagger
+        if n not in self._by_n:
+            return np.zeros((nw, nw), dtype=complex)
+        flat, Rp, v = self._by_n[n]
+        d = v * np.exp(2j * np.pi * (Rp @ np.asarray(k_par, dtype=float)[:2]))
+        out = (np.bincount(flat, weights=d.real, minlength=nw * nw)
+               + 1j * np.bincount(flat, weights=d.imag, minlength=nw * nw))
+        return out.reshape(nw, nw)
+
+    def blocks(self, k):
+        """(onsite, hopping) for the principal layer, as dense numpy arrays."""
+        L, nw = self.n_layers, self.nw
+        h = {n: self._h_n(n, k) for n in range(-(L - 1), 2 * L)}
+        H00 = np.empty((L * nw, L * nw), dtype=complex)
+        H01 = np.empty((L * nw, L * nw), dtype=complex)
+        for a in range(L):
+            for b in range(L):
+                H00[a * nw:(a + 1) * nw, b * nw:(b + 1) * nw] = h[b - a]
+                H01[a * nw:(a + 1) * nw, b * nw:(b + 1) * nw] = h[L + b - a]
+        return H00, H01
+
+
+class _SlabLayerBlocks:
+    """Same interface, backed by a tbmodels slab — for dense/HDF5 input."""
+
+    def __init__(self, slab_model, nw, uc, n_layers: int = 2):
+        self.slab_model = slab_model
+        self.nw = int(nw)
+        self.n_layers = int(n_layers)
+        self.uc = uc
+
+    def blocks(self, k):
+        n = self.nw * self.n_layers
+        Ham = np.asarray(self.slab_model.hamilton(list(k)))
+        return Ham[n:2 * n, n:2 * n].copy(), Ham[n:2 * n, 2 * n:3 * n].copy()
+
+
 def _generate_surface_kpm_vector(
     slab_model: tbmodels.Model,
     direction: int,
@@ -468,7 +1094,8 @@ def generate_k_path(
     N_path: int,
     labels: Optional[List[str]] = None,
     rec_vecs: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    breaks: Optional[Sequence[int]] = None,
+) -> Tuple[np.ndarray, ...]:
     """Generate a k-path connecting ``k_points`` with about ``N_path`` total samples.
 
     Parameters
@@ -485,6 +1112,11 @@ def generate_k_path(
         Reciprocal lattice vectors. If provided, segment lengths are
         measured in Cartesian (1/Å) space — otherwise they default to
         fractional length, which can over/undersample anisotropic cells.
+    breaks : sequence of int, optional
+        Node indices that OPEN a new branch of a discontinuous path (as
+        returned by `_seekpath_auto_path`). The segment arriving at such a
+        node is a zero-width junction: it contributes no path length and no
+        interpolated samples, and the junction pair shares one x position.
 
     Returns
     -------
@@ -496,6 +1128,9 @@ def generate_k_path(
     k_node : ndarray of shape (len(k_points),)
         Cumulative path length at each high-symmetry node (for x-tick
         positions on a band-structure figure).
+    sample_breaks : ndarray of int — ONLY returned when `breaks` is not None
+        Indices into k_vec/k_dist where a new branch starts (use to split
+        line drawing at discontinuities).
     """
     k_points = np.array(k_points)
     num_nodes = len(k_points)
@@ -504,8 +1139,17 @@ def generate_k_path(
     if labels is not None and len(labels) != num_nodes:
         raise ValueError("Number of labels must match the number of k-points.")
 
+    break_set = set(int(b) for b in breaks) if breaks is not None else set()
+    bad = [b for b in break_set if b < 1 or b >= num_nodes]
+    if bad:
+        raise ValueError(f"`breaks` indices out of range [1, {num_nodes - 1}]: {bad}")
+
     lengths = []
     for i in range(num_nodes - 1):
+        if (i + 1) in break_set:
+            # Zero-width junction between two branches.
+            lengths.append(0.0)
+            continue
         diff = k_points[i + 1] - k_points[i]
         if rec_vecs is not None:
             diff = np.dot(diff, rec_vecs)
@@ -513,28 +1157,47 @@ def generate_k_path(
     lengths = np.array(lengths)
     total_length = np.sum(lengths)
 
-    n_per_seg = np.round((lengths / total_length) * (N_path - 1)).astype(int)
-    n_per_seg[n_per_seg < 1] = 1
-    n_per_seg[-1] += (N_path - (np.sum(n_per_seg) + 1))
+    # One end-inclusive node per branch; distribute the rest by length.
+    n_branches = 1 + len(break_set)
+    n_alloc = max(N_path - n_branches, num_nodes - 1 - len(break_set))
+    n_per_seg = np.round((lengths / max(total_length, 1e-30)) * n_alloc).astype(int)
+    real = lengths > 0
+    n_per_seg[~real] = 0
+    n_per_seg[real & (n_per_seg < 1)] = 1
+    if real.any():
+        last_real = int(np.where(real)[0][-1])
+        n_per_seg[last_real] = max(
+            1, n_per_seg[last_real] + (n_alloc - int(np.sum(n_per_seg)))
+        )
 
     k_vec  = []
     k_dist = []
     k_node = [0.0]
+    sample_breaks = []
     current = 0.0
     for i in range(num_nodes - 1):
+        if (i + 1) in break_set:
+            # The next branch starts here, at the same x position.
+            sample_breaks.append(len(k_vec))
+            k_node.append(current)
+            continue
         n_pts = n_per_seg[i]
         L     = lengths[i]
-        if i == num_nodes - 2:
-            k_seg    = np.linspace(k_points[i], k_points[i + 1], n_pts + 1)
-            dist_seg = np.linspace(current, current + L, n_pts + 1)
-        else:
-            k_seg    = np.linspace(k_points[i], k_points[i + 1], n_pts + 1)[:-1]
-            dist_seg = np.linspace(current, current + L, n_pts + 1)[:-1]
+        # Include the end node when this segment closes a branch (or the path).
+        closes = (i == num_nodes - 2) or ((i + 2) in break_set)
+        k_seg    = np.linspace(k_points[i], k_points[i + 1], n_pts + 1)
+        dist_seg = np.linspace(current, current + L, n_pts + 1)
+        if not closes:
+            k_seg, dist_seg = k_seg[:-1], dist_seg[:-1]
         k_vec.extend(k_seg)
         k_dist.extend(dist_seg)
         current += L
         k_node.append(current)
-    return np.array(k_vec), np.array(k_dist), np.array(k_node)
+
+    if breaks is None:
+        return np.array(k_vec), np.array(k_dist), np.array(k_node)
+    return (np.array(k_vec), np.array(k_dist), np.array(k_node),
+            np.array(sample_breaks, dtype=int))
 
 
 # =====================================================================
@@ -555,6 +1218,44 @@ def _to_torch_sparse(H, device: str = "cpu") -> torch.Tensor:
     return torch.as_tensor(H, device=device, dtype=torch.complex128)
 
 
+def _kpm_moments_scipy(H, NC: int, NR: int, psi_in=None, avg_output: bool = True,
+                       dtype=np.complex64, seed: Optional[int] = None) -> np.ndarray:
+    """CPU Chebyshev recursion on scipy CSR — same math, doubling trick and
+    trace-scale normalization as `_kpm_1d` (see its docstring for the contract),
+    and what that function calls on the CPU.
+
+    scipy's CSR matmul beats `torch.sparse.mm` by ~3.3x here (0.167 vs 0.559 ms
+    for a 208-orbital block with 8 probes), and complex64 takes another ~15%.
+    KPM moments are stochastic to ~1/sqrt(NR*N) anyway, far above float32 noise
+    — though it does mean `mu_0` lands within ~5e-9 of `<psi|psi>` rather than
+    at machine precision, so do not gate on it more tightly than that.
+    """
+    N = H.shape[0]
+    Hs = sp.csr_matrix(H).astype(dtype)
+    if psi_in is None:
+        rng = np.random.default_rng(seed)
+        psi = np.exp(2j * np.pi * rng.random((N, NR))).astype(dtype)
+    else:
+        psi = np.asarray(psi_in, dtype=dtype)
+
+    mu = np.zeros((NR, NC), dtype=np.float64)
+    a_prev = psi                                  # alpha_0
+    a_curr = Hs @ psi                             # alpha_1
+    mu[:, 0] = np.real(np.einsum("ij,ij->j", psi.conj(), a_prev))
+    if NC > 1:
+        mu[:, 1] = np.real(np.einsum("ij,ij->j", psi.conj(), a_curr))
+    mu0, mu1 = mu[:, 0].copy(), mu[:, 1].copy() if NC > 1 else np.zeros(NR)
+    n = 1
+    while 2 * n < NC:
+        a_next = 2 * (Hs @ a_curr) - a_prev
+        mu[:, 2 * n] = 2 * np.real(np.einsum("ij,ij->j", a_curr.conj(), a_curr)) - mu0
+        if 2 * n + 1 < NC:
+            mu[:, 2 * n + 1] = 2 * np.real(np.einsum("ij,ij->j", a_next.conj(), a_curr)) - mu1
+        a_prev, a_curr = a_curr, a_next
+        n += 1
+    return mu.mean(axis=0) if avg_output else mu
+
+
 def _kpm_1d(
     H,
     NC: int,
@@ -566,10 +1267,48 @@ def _kpm_1d(
 ) -> np.ndarray:
     """KPM moment computation using the Chebyshev "doubling trick".
 
-    Identical math to the notebook's `kpm_1d`; reorganized only for
-    clarity. Returns the (NR-averaged or per-vector) moments mu_n of
-    length NC.
+    Returns the (NR-averaged, or per-vector when ``avg_output=False``) moments
+    mu_n of length NC, for a Hamiltonian ALREADY rescaled into [-1, 1].
+
+    Normalization contract
+    ----------------------
+    The moments are on the **trace scale**: ``mu_n`` estimates
+    ``Tr[P T_n(H~)]``, where P projects onto whatever subspace the probe vectors
+    span. Nothing here divides by the matrix dimension, and ``mu_0`` is
+    *computed* as ``<psi|psi>`` rather than assumed — which is what makes the
+    same recursion correct for every caller:
+
+    * `BulkDOS` — probes span all N orbitals, so the DOS integrates to
+      ``num_wann``: states/eV per cell, matching the exact path so that
+      ``method="auto"`` cannot change the units under you.
+    * `SurfaceSpectralDensity` — probes span one surface layer, so ``<psi|psi>``
+      is the number of orbitals in that layer and the result is the
+      layer-projected DOS ``Tr[P_surface delta(E-H)]``.
+    * `local_dos` — probes span one orbital group, giving ``Tr[P_g delta(E-H)]``;
+      this is why the group curves sum to the total.
+    * `orbital_weights` — delta probes on a SINGLE orbital, where ``<psi|psi>``
+      is 1.
+
+    So a ``1/N`` factor inside this function would be wrong for three of the four
+    callers (off by N for `orbital_weights`) and would desynchronise `BulkDOS`'s
+    two engines. Normalize in the caller, where the meaning of "per what" is
+    known. The sibling `OPT_API/kpm.py` divides by ``num_random * D`` instead and
+    is also correct — it is a bulk-only function whose contract is DOS per state.
+
+    Probe vectors must be unit-MODULUS random phases, ``exp(2*pi*i*u)`` with
+    ``u`` REAL uniform, so that ``E[|psi><psi|] = I``. Drawing ``u`` from
+    ``torch.rand`` with a COMPLEX dtype gives complex uniforms, hence a random
+    magnitude ``exp(-2*pi*Im u)``: the estimator then converges to ``c*Tr A``
+    with ``c = E|z|^2 = (1-exp(-4*pi))/(4*pi) ~ 0.0796``.
+
+    See ``tests/test_kpm_dos.py``, which pins each of these properties.
     """
+    # On CPU the scipy CSR recursion is ~3.3x faster than torch.sparse.mm for
+    # these block sizes; the torch path stays for GPU/MPS.
+    if str(device) == "cpu" and not torch.is_tensor(H):
+        return _kpm_moments_scipy(H, NC=NC, NR=NR, psi_in=psi_in,
+                                  avg_output=avg_output)
+
     dtype = torch.complex128
     if not torch.is_tensor(H):
         H = _to_torch_sparse(H, device=device)
@@ -580,34 +1319,58 @@ def _kpm_1d(
         NH = H.shape[0]
 
     if psi_in is None:
-        psi = torch.exp(1j * 2 * torch.pi * torch.rand((NH, NR), device=device, dtype=dtype))
+        # Random-PHASE probes: exp(2*pi*i*u) with u REAL uniform, so |psi_i| = 1
+        # and E[|psi><psi|] = I, which is what makes <psi|A|psi> an unbiased
+        # estimator of Tr A. Drawing u from torch.rand with a COMPLEX dtype (as
+        # this line used to) gives complex uniforms, so exp(2*pi*i*u) carries a
+        # random magnitude exp(-2*pi*Im u): the probes then estimate c*Tr A with
+        # c = E|z|^2 = (1-exp(-4*pi))/(4*pi) ~ 0.0796, i.e. every DOS came out
+        # ~12.6x too small.
+        phase = torch.rand((NH, NR), device=device, dtype=torch.float64)
+        psi = torch.exp(2j * torch.pi * phase).to(dtype)
     else:
         psi = torch.as_tensor(psi_in, device=device, dtype=dtype)
 
     mu_all = torch.zeros((NR, NC), dtype=dtype, device="cpu")
 
-    alpha_prev = psi.clone()
-    alpha_curr = torch.sparse.mm(H, alpha_prev)
+    # alpha_n = T_n(H)|psi>. Start with alpha_0 = |psi>, alpha_1 = H|psi>.
+    alpha_prev = psi.clone()                       # alpha_0
+    alpha_curr = torch.sparse.mm(H, alpha_prev)    # alpha_1
 
-    mu_all[:, 0] = 1.0
+    # mu_0 = <psi|psi>, NOT 1. The probes are unit-MODULUS random phases, so
+    # <psi|psi> = NH and E[|psi><psi|] = I, i.e. <psi|A|psi> estimates Tr A.
+    # Hard-coding mu_0 = 1 while every other moment sits on the trace scale is
+    # what made the reconstructed DOS negative: the doubling relations below
+    # subtract mu_0 from every even moment, so each was off by (<psi|psi> - 1).
+    # Surface-localized probes (a face projector P) give <psi|psi> = #orbitals
+    # in that layer and the same expression then yields Tr(P delta(E-H)) — the
+    # layer LDOS — so computing mu_0 rather than assuming it keeps both callers
+    # correct.
+    mu_all[:, 0] = torch.sum(torch.conj(psi) * psi, dim=0).cpu()
     mu_all[:, 1] = torch.sum(torch.conj(psi) * alpha_curr, dim=0).cpu()
 
-    n_stop = NC // 2
-    for n in range(2, n_stop):
-        alpha_next = 2 * torch.sparse.mm(H, alpha_curr) - alpha_prev
+    # Doubling trick: two moments per sparse product.
+    #   mu_{2n}   = 2<alpha_n|alpha_n>     - mu_0
+    #   mu_{2n+1} = 2<alpha_{n+1}|alpha_n> - mu_1
+    # The odd relation needs alpha_{n+1} (the vector just produced), not
+    # alpha_{n-1}; pairing it with alpha_prev shifted every odd moment by two
+    # slots and made mu_3 a verbatim copy of mu_1.
+    mu0_dev = mu_all[:, 0].to(device)
+    mu1_dev = mu_all[:, 1].to(device)
+    n = 1
+    while 2 * n < NC:
+        alpha_next = 2 * torch.sparse.mm(H, alpha_curr) - alpha_prev   # alpha_{n+1}
 
-        dot_nn  = torch.sum(torch.conj(alpha_curr) * alpha_curr, dim=0).real
-        dot_nn1 = torch.sum(torch.conj(alpha_prev) * alpha_curr, dim=0)
+        dot_nn   = torch.sum(torch.conj(alpha_curr) * alpha_curr, dim=0)
+        dot_n1n  = torch.sum(torch.conj(alpha_next) * alpha_curr, dim=0)
 
-        idx_even = 2 * n - 2
-        idx_odd  = 2 * n - 1
-        if idx_even < NC:
-            mu_all[:, idx_even] = (2 * dot_nn  - mu_all[:, 0].to(device)).cpu()
-        if idx_odd  < NC:
-            mu_all[:, idx_odd]  = (2 * dot_nn1 - mu_all[:, 1].to(device)).cpu()
+        mu_all[:, 2 * n] = (2 * dot_nn - mu0_dev).cpu()
+        if 2 * n + 1 < NC:
+            mu_all[:, 2 * n + 1] = (2 * dot_n1n - mu1_dev).cpu()
 
         alpha_prev = alpha_curr
         alpha_curr = alpha_next
+        n += 1
 
     if avg_output:
         return mu_all.mean(dim=0).real.numpy()
@@ -629,11 +1392,18 @@ def _dos_reconstruct(
     N_tilde: int = 0,
     NC: Optional[int] = None,
     device: str = "cpu",
+    center: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Chebyshev reconstruction of the DOS from KPM moments.
 
     Trimmed version of the notebook's `dos()` (drops the unused `dE_order`
     derivative branch). Returns (energy grid, DOS) as NumPy arrays.
+
+    `center` is the spectral centre b used when the moments were taken from
+    (H - b)/a. It matters for these Wannier models: semicore states put the
+    spectrum at e.g. [-113, +33] eV for Cu, so rescaling by max|E| wastes a
+    third of the Chebyshev resolution on empty spectrum, while centring gives
+    a = 73 eV instead of 114 eV — a 1.6x finer DOS for the same cost.
     """
     mu = torch.as_tensor(mu, device=device).to(torch.complex128)
     if NC is None or NC == 0:
@@ -649,7 +1419,12 @@ def _dos_reconstruct(
     E_grid = torch.linspace(E_range[0], E_range[1], N_tilde + 1,
                             device=device, dtype=torch.float64)
 
-    mask  = torch.abs(E_grid) < a
+    # Stay clear of the spectral edges: the reconstruction carries a
+    # 1/sqrt(1-x^2) factor, so a grid point landing at |x| -> 1 blows up (a
+    # window reaching the band edge produced 1e95 before this guard). KPM has no
+    # information finer than ~1/NC anyway, so trimming that sliver costs nothing.
+    edge  = max(1e-6, 2.0 / max(int(NC), 1))
+    mask  = torch.abs(E_grid - float(center)) < a * (1.0 - edge)
     E_val = E_grid[mask]
 
     n_idx    = torch.arange(NC, device=device)
@@ -658,7 +1433,7 @@ def _dos_reconstruct(
     h_n[0]   = 1.0
     mu_tilde = mu[:NC].real * g_n * h_n
 
-    x = E_val / a
+    x = (E_val - float(center)) / a
     theta = torch.acos(x)
     cos_n_theta = torch.cos(n_idx.unsqueeze(1).double() * theta.unsqueeze(0))
     sum_tn = torch.sum(mu_tilde.unsqueeze(1) * cos_n_theta, dim=0)
@@ -674,7 +1449,7 @@ def _dos_reconstruct(
 # LOPEZ-SANCHO RECURSION  (private)
 # =====================================================================
 
-@torch.no_grad()
+@_lazy_no_grad
 def _recursion_torch(
     onsiteH: torch.Tensor,
     HoppH:   torch.Tensor,
@@ -683,12 +1458,17 @@ def _recursion_torch(
     eps: float,
     delta: float = 0.0,
     I: Optional[torch.Tensor] = None,
+    tol: float = 1e-10,
 ) -> Tuple[float, float, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """One Lopez-Sancho iteration set for a (onsite, hopping) block pair.
+    """Lopez-Sancho decimation for a (onsite, hopping) block pair.
 
     Returns (A_L, A_R, HL, HR, HB) — the surface spectral densities at
-    the left and right ends plus the renormalized matrices, matching
-    the notebook.
+    the left and right ends plus the renormalized matrices.
+
+    ``NN`` is a MAXIMUM: each iteration doubles the number of layers folded in,
+    so the couplings fall off super-exponentially and the loop exits as soon as
+    both are below ``tol``. Run to a fixed small count instead and the answer is
+    simply the wrong one — a semi-infinite lead truncated to 2^NN layers.
 
     Optimization vs notebook: accepts a pre-allocated identity matrix `I`
     so callers that loop over many (k, w) pairs don't allocate it per
@@ -712,11 +1492,15 @@ def _recursion_torch(
         A         = z * I - HB
         GB_beta   = torch.linalg.solve(A, beta)
         GB_alpha  = torch.linalg.solve(A, alpha)
-        HL        = HL + alpha @ GB_beta
-        HR        = HR + beta  @ GB_alpha
-        HB        = HB + HL + HR
+        agb       = alpha @ GB_beta
+        bga       = beta  @ GB_alpha
+        HL        = HL + agb
+        HR        = HR + bga
+        HB        = HB + agb + bga      # increments only — see the batched variant
         alpha     = alpha @ GB_alpha
         beta      = beta  @ GB_beta
+        if (alpha.abs().max() < tol) and (beta.abs().max() < tol):
+            break
 
     if delta != 0:
         HL = HL + delta * I
@@ -729,7 +1513,7 @@ def _recursion_torch(
     return AL, AR, HL, HR, HB
 
 
-@torch.no_grad()
+@_lazy_no_grad
 def _recursion_torch_batched(
     onsiteH_b: torch.Tensor,
     HoppH_b:   torch.Tensor,
@@ -738,6 +1522,7 @@ def _recursion_torch_batched(
     eps: float,
     delta: float = 0.0,
     I: Optional[torch.Tensor] = None,
+    tol: float = 1e-10,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Batched Lopez-Sancho — runs `B` independent recursions in lock-step.
 
@@ -757,10 +1542,12 @@ def _recursion_torch_batched(
         HoppH_b:   ``(B, dim, dim)`` complex tensor — hopping block.
         w_b:       ``(B,)`` real or complex tensor — energies (one per
             batch item).
-        NN:        Number of Lopez-Sancho iterations.
+        NN:        MAXIMUM Lopez-Sancho iterations; the loop exits early once
+            every batch item's couplings fall below ``tol``.
         eps:       Imaginary broadening (same for all items).
         delta:     Optional real shift applied to ``HL``/``HR``.
         I:         Optional pre-allocated ``(dim, dim)`` identity matrix.
+        tol:       Convergence threshold on ``max|alpha|``/``max|beta|``.
 
     Returns:
         Tuple ``(AL, AR)`` of length-``B`` numpy arrays — the surface
@@ -794,11 +1581,24 @@ def _recursion_torch_batched(
         GB_beta  = GB[..., :dim]
         GB_alpha = GB[..., dim:]
 
-        HL    = HL + alpha @ GB_beta
-        HR    = HR + beta  @ GB_alpha
-        HB    = HB + HL + HR
+        agb   = alpha @ GB_beta
+        bga   = beta  @ GB_alpha
+        HL    = HL + agb
+        HR    = HR + bga
+        # Bulk term accumulates the INCREMENTS only. `HB = HB + HL + HR` injects
+        # a whole extra copy of (HL + HR) — each of which already contains the
+        # on-site block and every earlier increment — per iteration, so the
+        # effective bulk Hamiltonian grows without bound, g = (z-HB)^-1 is
+        # over-suppressed, and the recursion settles on a converged-looking but
+        # wrong surface density (measured 33% high against the Sancho-Rubio
+        # reference in ru_interconnect/scripts/negf_qttools.py).
+        HB    = HB + agb + bga
         alpha = alpha @ GB_alpha
         beta  = beta  @ GB_beta
+        # Every batch item must have converged before stopping: they are
+        # different energies and converge at different rates.
+        if (alpha.abs().amax() < tol) and (beta.abs().amax() < tol):
+            break
 
     if delta != 0:
         HL = HL + delta * I_b
@@ -885,17 +1685,63 @@ def _reciprocal_lattice(a_matrix: np.ndarray) -> np.ndarray:
 # =====================================================================
 
 class BulkDOS:
-    """k-mesh-averaged density of states via KPM.
+    """k-mesh-averaged density of states, in **states/eV per cell**.
 
-    For each k in a uniform Monkhorst-Pack-like mesh, builds the
-    periodic-cell Hamiltonian H(k), runs KPM with `NV` random phase
-    vectors, accumulates Chebyshev moments, then reconstructs the DOS
-    on the requested energy grid.
+    Integrates to ``num_wann`` over the full spectrum; ``run()`` prints that sum
+    rule so a normalization or windowing mistake is visible rather than
+    plausible. These are spinful SOC models — each Wannier slot holds one
+    electron — so do **not** apply a factor of 2.
+
+    Two engines, chosen by size:
+
+    * ``"exact"`` — dense ``eigvalsh`` of H(k) on the mesh, integrated by the
+      **linear tetrahedron method** (the default). Far cheaper than KPM for
+      ordinary cells (26-orbital Cu: 0.15 s versus 5.9 s) and at no fixed
+      resolution.
+    * ``"kpm"`` — Chebyshev expansion with stochastic traces. O(N) in the
+      Hamiltonian, so it is the route for large cells where diagonalisation is
+      hopeless; the two agree to well under one state.
+
+    ``method="auto"`` (default) takes ``"exact"`` at or below
+    ``exact_max_orbitals`` orbitals and ``"kpm"`` above.
+
+    Input may be a ``SparseHR``, an ``.npz`` path, a ``tbmodels.Model``, or a
+    path to an HDF5 / ``_hr.dat`` model. A sparse model is used **as** a sparse
+    model — the dense HDF5 the API emits only for small systems is never needed.
 
     Construction
     ------------
-        BulkDOS(model_or_path, k_mesh=(4,4,4), energies=(-5, 5),
-                NC=2048, NV=4, device='cpu')
+        BulkDOS("wannier90_hr.npz", k_mesh=(8, 8, 8), energies=(-12, 12))
+        BulkDOS(shr, method="kpm", resolution=0.05)      # 50 meV, moments sized for you
+
+    Parameters
+    ----------
+    k_mesh : Gamma-centred mesh the DOS is averaged over.
+    energies : ``(min, max)`` of the OUTPUT window. It does not have to contain
+        the whole spectrum, but the sum rule only reaches ``num_wann`` if it does.
+    method : one of ``"auto"``, ``"exact"``, ``"kpm"``.
+    smearing : how the exact path turns eigenvalues into a curve — one of
+        ``"tetrahedron"``, ``"gaussian"``, or ``"auto"`` (default). ``"auto"``
+        takes the tetrahedron method unless you pass ``sigma`` or ``resolution``,
+        which are requests for smearing, and falls back to Gaussian if the mesh
+        has a direction with a single k-point (nothing to interpolate).
+
+        Prefer the tetrahedron method. It has **no width parameter**, so a gap
+        stays exactly empty instead of being filled in by the tails of states on
+        either side, van Hove singularities keep their shape, and it converges
+        much faster in k: on simple-cubic tight binding at an 8^3 mesh it is 65x
+        closer to the converged DOS than Gaussian smearing at sigma = 0.05 eV.
+        Gaussian remains the right choice when you deliberately want a smooth
+        curve at a stated resolution, or on a mesh too coarse for tetrahedra.
+    resolution : target energy resolution in eV. Sets the KPM moment count from
+        the spectral width (``NC ~ pi*a/resolution``), or the Gaussian sigma on
+        the exact path. Prefer this to guessing ``NC``: these models carry
+        semicore states, so the spectrum is wide — Cu spans 146 eV, where the
+        old ``NC=2048`` default resolved only ~0.2 eV near E_F.
+    sigma : Gaussian broadening for the exact path (default 0.05 eV). Passing it
+        selects Gaussian smearing unless ``smearing`` says otherwise.
+    NC, NV : KPM moments and random probe vectors; ignored by the exact path.
+    exact_max_orbitals : size at which ``"auto"`` switches to KPM.
 
     Run
     ---
@@ -905,7 +1751,7 @@ class BulkDOS:
 
     def __init__(
         self,
-        model_or_path: Union[str, tbmodels.Model],
+        model_or_path,
         k_mesh: Tuple[int, int, int] = (4, 4, 4),
         energies: Tuple[float, float] = (-5.0, 5.0),
         NC: int = 2048,
@@ -913,8 +1759,30 @@ class BulkDOS:
         N_tilde: Optional[int] = None,
         device: str = "cpu",
         verbose: bool = True,
+        method: str = "auto",
+        resolution: Optional[float] = None,
+        sigma: Optional[float] = None,
+        exact_max_orbitals: int = 4000,
+        smearing: str = "auto",
     ):
-        self.model    = _load_model(model_or_path)
+        """method: one of "auto", "exact", "kpm".
+
+        "exact" diagonalises H(k) on the mesh and Gaussian-broadens — exact, and
+        for anything under a few thousand orbitals it is ORDERS faster than KPM
+        (26-orbital cell: <1 ms/k vs ~3 s for a 2048-moment KPM, and without
+        KPM's finite resolution). "kpm" is the O(N) route that wins on large
+        cells. "auto" (default) picks exact when num_wann <= exact_max_orbitals.
+
+        resolution : target energy resolution in eV. For KPM it sets the moment
+        count (NC = pi*a/resolution, `a` = spectral half-width); for the exact
+        path it sets the Gaussian sigma. Without it KPM keeps NC and you get
+        whatever resolution that buys — which on a semicore-bearing model is
+        coarse: Cu's 146 eV span at NC=2048 resolves only ~0.2 eV.
+        """
+        # Sparse in, sparse throughout — see _HSource.
+        self._src     = _HSource(model_or_path)
+        self.model    = self._src.model          # None for a sparse source
+        self.num_wann = self._src.size
         self.k_mesh   = tuple(int(x) for x in k_mesh)
         self.energies = tuple(float(x) for x in energies)
         self.NC       = int(NC)
@@ -922,10 +1790,86 @@ class BulkDOS:
         self.N_tilde  = int(N_tilde) if N_tilde is not None else 2 * self.NC
         self.device   = device
         self.verbose  = bool(verbose)
-        try:
-            self.model.set_sparse(True)
-        except AttributeError:
-            pass
+        self.resolution = float(resolution) if resolution else None
+        self.sigma    = float(sigma) if sigma else None
+        self.exact_max_orbitals = int(exact_max_orbitals)
+        if smearing not in ("auto", "tetrahedron", "gaussian"):
+            raise ValueError(
+                f"smearing must be 'auto', 'tetrahedron' or 'gaussian'; got {smearing!r}")
+        self.smearing = smearing
+        self._smearing_used = None
+        if method not in ("auto", "exact", "kpm"):
+            raise ValueError(f"method must be 'auto', 'exact' or 'kpm'; got {method!r}")
+        self.method = ("exact" if self.num_wann <= self.exact_max_orbitals else "kpm") \
+            if method == "auto" else method
+
+    def _H(self, k, dense: bool):
+        """H(k) for one k-point, Hermitised. Sparse CSR unless `dense`."""
+        return self._src.hk(k, dense=dense)
+
+    def _spectral_bounds(self, ks, n_sample: int = 8):
+        return spectral_bounds(self._src, ks, n_sample=n_sample)
+
+    def _resolve_smearing(self):
+        """Which broadening the exact path will actually use, and why."""
+        if self.smearing != "auto":
+            return self.smearing      # explicit: tetrahedron_dos raises if the mesh is unusable
+        # An explicit sigma/resolution is a request for smearing; otherwise the
+        # tetrahedron method, which needs no width at all.
+        if self.sigma or self.resolution:
+            return "gaussian"
+        if min(self.k_mesh) < 2:
+            if self.verbose:
+                print(f"[BulkDOS] k_mesh {self.k_mesh} has a direction with one point, "
+                      f"which leaves nothing to interpolate — falling back to Gaussian "
+                      f"smearing. Use at least 2 k-points per direction for tetrahedra.")
+            return "gaussian"
+        return "tetrahedron"
+
+    def _run_exact(self, ks):
+        """Dense eigvalsh per k, then tetrahedron integration (or Gaussian
+        smearing if asked for). states/eV/cell."""
+        E = np.linspace(self.energies[0], self.energies[1], self.N_tilde + 1)
+        iter_ks = tqdm(ks, desc="Bulk DOS (exact)") if self.verbose else ks
+        eigs = np.asarray([np.linalg.eigvalsh(self._H(k, dense=True)) for k in iter_ks])
+        self._spectral = (float(eigs.min()), float(eigs.max()))
+
+        mode = self._resolve_smearing()
+        self._smearing_used = mode
+        if mode == "tetrahedron":
+            dos = tetrahedron_dos(eigs.reshape(self.k_mesh + (-1,)), E,
+                                  lattice=self._src.uc)
+            self._resolution_used = None
+        else:
+            sigma = self.sigma or self.resolution or 0.05
+            dos = broaden(eigs.ravel(), E, sigma) / len(ks)
+            self._resolution_used = sigma
+        return E, dos
+
+    def _run_kpm(self, ks):
+        """Chebyshev/KPM with ONE global rescaling for the whole mesh, so the
+        moments can be averaged and reconstructed once instead of running a
+        [N_tilde x NC] cosine transform per k-point."""
+        a, b, lo, hi = self._spectral_bounds(ks)
+        NC = self.NC
+        if self.resolution:
+            NC = int(max(64, 2 * np.ceil(np.pi * a / self.resolution / 2)))
+        self._spectral = (lo, hi)
+        self._resolution_used = np.pi * a / NC
+        if self.verbose:
+            print(f"[BulkDOS] spectrum [{lo:.2f}, {hi:.2f}] eV -> a={a:.2f}, b={b:.2f}; "
+                  f"NC={NC} gives ~{1000 * self._resolution_used:.0f} meV resolution")
+
+        mu = np.zeros(NC, dtype=np.float64)
+        iter_ks = tqdm(ks, desc="Bulk DOS (KPM)") if self.verbose else ks
+        for k in iter_ks:
+            H = self._H(k, dense=False).tocsr()
+            H_resc = (H - b * sp.identity(H.shape[0], dtype=H.dtype, format="csr")) / a
+            mu += _kpm_1d(H_resc, NC=NC, NR=self.NV, avg_output=True, device=self.device)
+        mu /= len(ks)
+        E, dos = _dos_reconstruct(mu, a, E_range=self.energies, N_tilde=self.N_tilde,
+                                  NC=NC, device=self.device, center=b)
+        return E, np.nan_to_num(dos, nan=0.0)
 
     def run(self) -> BulkDOSResult:
         kx_n, ky_n, kz_n = self.k_mesh
@@ -936,37 +1880,26 @@ class BulkDOS:
             indexing="ij",
         ), axis=-1).reshape(-1, 3)
 
-        mu_accum = np.zeros(self.NC, dtype=np.float64)
-        iter_ks  = tqdm(ks, desc="Bulk DOS (k-mesh)") if self.verbose else ks
-        for k in iter_ks:
-            H = sp.csr_matrix(self.model.hamilton(k=k))
-            alpha = spla.eigsh(H, k=1, which="LM", maxiter=300,
-                               return_eigenvectors=False, tol=0.25)
-            a_norm = (np.abs(alpha[0]) + 0.5)
-            H_resc = H / a_norm
+        if self.method == "exact":
+            energies, dos = self._run_exact(ks)
+        else:
+            energies, dos = self._run_kpm(ks)
 
-            mu = _kpm_1d(H_resc, NC=self.NC, NR=self.NV,
-                         avg_output=True, device=self.device)
-            # Normalize moments back to the original spectral scale by
-            # remembering `a_norm` per k. Since the rescale changes per
-            # k, we reconstruct DOS PER k and average those instead of
-            # averaging moments (which would conflate scales).
-            E_k, rho_k = _dos_reconstruct(
-                mu, a_norm, E_range=self.energies,
-                N_tilde=self.N_tilde, NC=self.NC, device=self.device,
-            )
-            if not hasattr(self, "_E_ref"):
-                self._E_ref   = E_k
-                self._rho_acc = np.zeros_like(rho_k)
-            self._rho_acc += rho_k
-
-        energies = self._E_ref
-        dos      = np.nan_to_num(self._rho_acc / len(ks), nan=0.0)
+        # Sum rule: the DOS is states/eV/cell, so it must integrate to the
+        # number of Wannier functions. Reporting it makes a silent
+        # normalization or truncation error visible instead of plausible.
+        if self.verbose:
+            total = float(trapezoid(dos, energies))
+            span = (energies[0] <= self._spectral[0]) and (energies[-1] >= self._spectral[1])
+            note = "" if span else "  (window clips the spectrum, so < num_wann is expected)"
+            how = f"{self.method}" + (f"/{self._smearing_used}" if self._smearing_used else "")
+            print(f"[BulkDOS] {how}: integral {total:.3f} states "
+                  f"vs num_wann {self.num_wann}{note}")
 
         fig, ax = plt.subplots(figsize=(8, 5))
         ax.plot(energies, dos, lw=1.5)
         ax.set_xlabel("E (eV)", fontsize=14)
-        ax.set_ylabel("DOS (a.u.)", fontsize=14)
+        ax.set_ylabel("DOS (states/eV/cell)", fontsize=14)
         ax.set_xlim(self.energies)
         ax.grid(alpha=0.3)
         plt.close(fig)
@@ -981,8 +1914,8 @@ class BulkDOS:
 class SurfaceSpectralDensity:
     """Surface DOS along a k-path via KPM, for top and bottom surfaces.
 
-    Construction
-    ------------
+    Construction::
+
         SurfaceSpectralDensity(
             model_or_path, surface=np.eye(3), LZ=5,
             energies=(E_F-1, E_F+1),
@@ -1012,16 +1945,15 @@ class SurfaceSpectralDensity:
         rng_seed: Optional[int] = None,
     ):
         model = _load_model(model_or_path)
-        try:
-            model.set_sparse(True)
-        except AttributeError:
-            pass
 
         # Build reoriented + slab model ONCE at construction.
         model    = _reorient_model(model, surface)
-        # Notebook flattened positions to 0 — kept for parity (KPM doesn't
-        # use them, but downstream code that reads model.pos shouldn't be
-        # surprised).
+        # Flatten positions to 0 BEFORE building the supercell. This is load
+        # bearing, not cosmetic: `supercell` then places every orbital of cell
+        # j at fractional j/thickness along the slab axis, which is exactly what
+        # `_generate_surface_kpm_vector` keys on to pick out a single surface
+        # layer (and what makes the orbital ordering cell-major, which the
+        # Lopez-Sancho classes slice by index).
         model.pos = 0 * np.array(model.pos)
         slab_model = _remove_periodicity(model, direction=2, thickness=LZ)
 
@@ -1062,36 +1994,75 @@ class SurfaceSpectralDensity:
         self.device     = device
         self.verbose    = verbose
 
+    def _spectral_window(self):
+        """One (a, b) rescaling for the whole k-path.
+
+        The slab spectrum barely moves with k-parallel (measured 75.690 vs
+        75.689 eV across a full path), so sampling a few k-points is enough —
+        and a SHARED window is what lets every k use the same Chebyshev
+        expansion. Two things this fixes versus the old per-k
+        ``a = |eigsh(tol=0.25)| + 0.5``:
+
+        * it is **centred** on the spectrum, ``(H - b)/a``, rather than divided
+          by ``max|E|``. On a semicore-bearing slab that is free resolution:
+          MgSe spans [-75.7, 9.4] eV, so the uncentred half-width is 1.78x the
+          centred one and needed 1.78x the moments for the same resolution.
+        * the margin is real. ``+0.5 eV`` on a 75.7 eV spectrum is 0.66%, and
+          `eigsh` with ``tol=0.25`` is only promising 25% — any underestimate
+          puts an eigenvalue outside [-1, 1] and the Chebyshev series diverges
+          exponentially.
+        """
+        idx = np.unique(np.linspace(0, len(self.k_vec) - 1,
+                                    min(8, len(self.k_vec))).astype(int))
+        lo, hi = np.inf, -np.inf
+        for i in idx:
+            H = sp.csr_matrix(self.slab_model.hamilton(k=np.array(self.k_vec[i])))
+            if H.shape[0] <= 512:
+                w = np.linalg.eigvalsh(H.toarray())
+                lo, hi = min(lo, w[0]), max(hi, w[-1])
+            else:
+                hi = max(hi, float(spla.eigsh(H, k=1, which="LA", maxiter=2000,
+                                              return_eigenvectors=False, tol=1e-6)[0]))
+                lo = min(lo, float(spla.eigsh(H, k=1, which="SA", maxiter=2000,
+                                              return_eigenvectors=False, tol=1e-6)[0]))
+        pad = 0.02 * (hi - lo)              # covers k-points that were not sampled
+        return 0.5 * (hi - lo) + pad, 0.5 * (hi + lo), lo, hi
+
     def run(self) -> SurfaceSpectralDensityResult:
         Results_top: List[np.ndarray] = []
         Results_bot: List[np.ndarray] = []
+
+        a_norm, centre, lo, hi = self._spectral_window()
+        if self.verbose:
+            print(f"[SurfaceSpectralDensity] slab spectrum [{lo:.2f}, {hi:.2f}] eV -> "
+                  f"a={a_norm:.2f}, b={centre:.2f}; NC={self.NC} gives "
+                  f"~{1000 * np.pi * a_norm / self.NC:.0f} meV resolution")
+
+        # Top and bottom probes go through ONE recursion. They only differ in
+        # the probe vector, and the Chebyshev recursion is driven by H, so
+        # running them separately doubled the sparse matrix products — which the
+        # profile put at half of total runtime.
+        psi_both = np.concatenate([self._top_psi, self._bot_psi], axis=1)
+        nv = self._top_psi.shape[1]
 
         iter_k = tqdm(self.k_vec, desc="Surface KPM (k-path)") if self.verbose else self.k_vec
         for k in iter_k:
             kp = np.array(k)
             H  = sp.csr_matrix(self.slab_model.hamilton(k=kp))
-            alpha = spla.eigsh(H, k=1, which="LM", maxiter=300,
-                               return_eigenvectors=False, tol=0.25)
-            a_norm = (np.abs(alpha[0]) + 0.5)
-            H_resc = H / a_norm
+            H_resc = (H - centre * sp.identity(H.shape[0], dtype=H.dtype,
+                                               format="csr")) / a_norm
 
-            # Top surface
-            mu = _kpm_1d(H_resc, NC=self.NC, NR=self.NV,
-                         psi_in=self._top_psi, avg_output=True,
-                         device=self.device)
-            E_grid, rho_top = _dos_reconstruct(
-                mu, a_norm, E_range=self.energies, NC=self.NC, device=self.device,
-            )
-            Results_top.append(rho_top)
-
-            # Bottom surface
-            mu = _kpm_1d(H_resc, NC=self.NC, NR=self.NV,
-                         psi_in=self._bot_psi, avg_output=True,
-                         device=self.device)
-            E_grid, rho_bot = _dos_reconstruct(
-                mu, a_norm, E_range=self.energies, NC=self.NC, device=self.device,
-            )
-            Results_bot.append(rho_bot)
+            mu_all = _kpm_1d(H_resc, NC=self.NC, NR=psi_both.shape[1],
+                             psi_in=psi_both, avg_output=False,
+                             device=self.device)
+            mu_all = np.asarray(mu_all).real
+            for mu, out in ((mu_all[:nv].mean(axis=0), Results_top),
+                            (mu_all[nv:].mean(axis=0), Results_bot)):
+                E_grid, rho = _dos_reconstruct(
+                    mu, a_norm, E_range=self.energies, NC=self.NC,
+                    device=self.device, center=centre,
+                )
+                out.append(rho)
 
         Results_top = np.nan_to_num(np.array(Results_top), nan=0.0)
         Results_bot = np.nan_to_num(np.array(Results_bot), nan=0.0)
@@ -1131,16 +2102,26 @@ class SurfaceSpectralDensity:
 class SurfaceGreensFunction:
     """Surface Green's function along a k-path via Lopez-Sancho recursion.
 
-    Construction
-    ------------
+    Construction::
+
         SurfaceGreensFunction(
             model_or_path, surface=np.eye(3),
             energies=np.linspace(-1, 1, 101),
             k_path=[[0,0,0], [0,0,0.5], ...],
             N_path=101, k_labels=None,
-            thickness=6, NN=5, eps=0.005, delta=0.0,
+            thickness=6, NN=30, eps=0.005, delta=0.0,
             device='cpu', chunk_size=256, n_jobs=1,
         )
+
+    Convergence
+    -----------
+    ``NN`` is the MAXIMUM number of Lopez-Sancho iterations, not a fixed count:
+    each one folds in twice as many layers, so the inter-layer couplings shrink
+    super-exponentially and the recursion stops as soon as they are negligible
+    (typically 12-15 iterations). Truncating early does not approximate a
+    semi-infinite lead — it silently models a finite one, and the surface
+    spectral density is then simply wrong (on random 4x4 blocks, ``NN=5`` came
+    out 42-136% off the converged answer, ``NN=8`` up to 39% off).
 
     Performance
     -----------
@@ -1173,7 +2154,7 @@ class SurfaceGreensFunction:
         N_path: int = 101,
         k_labels: Optional[List[str]] = None,
         thickness: int = 6,
-        NN: int = 5,
+        NN: int = 30,
         eps: float = 0.005,
         delta: float = 0.0,
         device: str = "cpu",
@@ -1181,15 +2162,27 @@ class SurfaceGreensFunction:
         chunk_size: int = 256,
         n_jobs: int = 1,
     ):
-        model = _load_model(model_or_path)
-        try:
-            model.set_sparse(True)
-        except AttributeError:
-            pass
-        model     = _reorient_model(model, surface)
-        model.pos = 0 * np.array(model.pos)
-        self.slab_model = _remove_periodicity(model, direction=2, thickness=thickness)
-        self.num_wann   = len(model.pos)
+        # Sparse in -> stay sparse: build the layer blocks straight from H(R)
+        # instead of converting, reorienting, building a supercell and
+        # densifying one (thickness*nw)^2 matrix per k-point.
+        _shr = _sparse_hr_or_none(model_or_path)
+        if _shr is not None:
+            self._layers = _SparseLayerBlocks(_shr, surface, n_layers=2)
+            _check_principal_layer(self._layers.max_perp, thickness)
+            if self._layers.uc is not None:      # slab cell: a3 spans the whole slab
+                self._layers.uc = np.asarray(self._layers.uc, dtype=float).copy()
+                self._layers.uc[2] *= thickness
+            self.slab_model = None
+            self.num_wann = self._layers.nw
+        else:
+            model     = _reorient_model(_load_model(model_or_path), surface)
+            model.pos = 0 * np.array(model.pos)
+            _check_principal_layer(
+                max((abs(int(R[2])) for R in model.hop), default=0), thickness)
+            self.slab_model = _remove_periodicity(model, direction=2, thickness=thickness)
+            self.num_wann   = len(model.pos)
+            self._layers = _SlabLayerBlocks(self.slab_model, self.num_wann,
+                                            self.slab_model.uc, n_layers=2)
 
         k_vec, k_dist, k_node = generate_k_path(k_path, N_path)
         node_index = [0]
@@ -1247,11 +2240,7 @@ class SurfaceGreensFunction:
             # across the process boundary.
             blocks = []
             for k in self.k_vec:
-                Ham_np = np.asarray(self.slab_model.hamilton(k))
-                blocks.append((
-                    Ham_np[2 * nwl:4 * nwl, 2 * nwl:4 * nwl].copy(),
-                    Ham_np[2 * nwl:4 * nwl, 4 * nwl:].copy(),
-                ))
+                blocks.append(self._layers.blocks(k))
 
             dtype_str = "complex64" if self.dtype == torch.complex64 else "complex128"
             energies_np = np.asarray(self.energies)
@@ -1283,13 +2272,9 @@ class SurfaceGreensFunction:
             iter_k = tqdm(enumerate(self.k_vec), total=Nk, desc="Surface GF") \
                      if self.verbose else enumerate(self.k_vec)
             for ik, k in iter_k:
-                Ham_np = self.slab_model.hamilton(k)
-                Ham = torch.as_tensor(np.asarray(Ham_np), device=self.device, dtype=self.dtype)
-
-                # Take the "interior" 2*num_wann x 2*num_wann block and the
-                # corresponding hopping block.
-                onsiteH = Ham[2 * nwl:4 * nwl, 2 * nwl:4 * nwl]
-                HoppH   = Ham[2 * nwl:4 * nwl, 4 * nwl:]
+                oH, hH = self._layers.blocks(k)
+                onsiteH = torch.as_tensor(oH, device=self.device, dtype=self.dtype)
+                HoppH   = torch.as_tensor(hH, device=self.device, dtype=self.dtype)
 
                 # Batch the recursion over all (or a chunk of) energies. The
                 # slab blocks are constant across energies for a given k, so
@@ -1361,7 +2346,7 @@ class FermiArcMap:
         Nx: int,
         Ny: int,
         thickness: int = 6,
-        NN: int = 5,
+        NN: int = 30,
         eps: float = 0.005,
         delta: float = 0.0,
         device: str = "cuda",
@@ -1369,15 +2354,27 @@ class FermiArcMap:
         chunk_size: int = 128,
         n_jobs: int = 1,
     ):
-        model = _load_model(model_or_path)
-        try:
-            model.set_sparse(True)
-        except AttributeError:
-            pass
-        model     = _reorient_model(model, surface)
-        model.pos = 0 * np.array(model.pos)
-        self.slab_model = _remove_periodicity(model, direction=2, thickness=thickness)
-        self.num_wann   = len(model.pos)
+        # Sparse in -> stay sparse: build the layer blocks straight from H(R)
+        # instead of converting, reorienting, building a supercell and
+        # densifying one (thickness*nw)^2 matrix per k-point.
+        _shr = _sparse_hr_or_none(model_or_path)
+        if _shr is not None:
+            self._layers = _SparseLayerBlocks(_shr, surface, n_layers=2)
+            _check_principal_layer(self._layers.max_perp, thickness)
+            if self._layers.uc is not None:      # slab cell: a3 spans the whole slab
+                self._layers.uc = np.asarray(self._layers.uc, dtype=float).copy()
+                self._layers.uc[2] *= thickness
+            self.slab_model = None
+            self.num_wann = self._layers.nw
+        else:
+            model     = _reorient_model(_load_model(model_or_path), surface)
+            model.pos = 0 * np.array(model.pos)
+            _check_principal_layer(
+                max((abs(int(R[2])) for R in model.hop), default=0), thickness)
+            self.slab_model = _remove_periodicity(model, direction=2, thickness=thickness)
+            self.num_wann   = len(model.pos)
+            self._layers = _SlabLayerBlocks(self.slab_model, self.num_wann,
+                                            self.slab_model.uc, n_layers=2)
 
         self.energy    = float(energy)
         self.Nx        = int(Nx)
@@ -1397,7 +2394,7 @@ class FermiArcMap:
         self.dtype  = torch.complex64 if str(self.device) == "mps" else torch.complex128
 
         # Cache reciprocal lattice for Cartesian k positions.
-        uc = self.slab_model.uc
+        uc = self._layers.uc
         if uc is None:
             uc = np.eye(3)
         self._kvecs_cart = _reciprocal_lattice(np.asarray(uc))
@@ -1418,8 +2415,25 @@ class FermiArcMap:
         ).reshape(-1, 3)                          # (Nx*Ny, 3)
         total = ks.shape[0]
 
-        PosX = (self._kvecs_cart @ ks.T)[0]
-        PosY = (self._kvecs_cart @ ks.T)[1]
+        # Plot coordinates in the SURFACE BZ plane, not in Cartesian x/y.
+        #
+        # The surface BZ is spanned by b1 and b2, and that plane is not the
+        # Cartesian xy-plane unless a3 happens to be perpendicular to a1 x a2.
+        # Taking the x and y Cartesian components of k therefore projects the
+        # 2D grid onto an arbitrary plane, and for the common fcc primitive cell
+        # it collapses it onto a LINE: b1 = (-1.15, 1.15, 1.15) and
+        # b2 = (1.15, -1.15, 1.15) have exactly anti-parallel in-plane parts, so
+        # every k-point landed on one line and `griddata` died inside Qhull
+        # ("initial simplex is flat"). Project onto an orthonormal basis of
+        # span(b1, b2) instead — exact for any cell, and the usual kx/ky for an
+        # orthogonal one.
+        k_cart = ks @ self._kvecs_cart                    # [N, 3]
+        b1, b2 = self._kvecs_cart[0], self._kvecs_cart[1]
+        e1 = b1 / np.linalg.norm(b1)
+        e2 = b2 - np.dot(b2, e1) * e1
+        e2 = e2 / np.linalg.norm(e2)
+        PosX = k_cart @ e1
+        PosY = k_cart @ e2
 
         dim   = 2 * self.num_wann
         nwl   = self.num_wann
@@ -1445,11 +2459,7 @@ class FermiArcMap:
             # Pre-build all the slab block pairs in the parent — cheap.
             blocks = []
             for k in ks:
-                Ham_np = np.asarray(self.slab_model.hamilton(list(k)))
-                blocks.append((
-                    Ham_np[2 * nwl:4 * nwl, 2 * nwl:4 * nwl].copy(),
-                    Ham_np[2 * nwl:4 * nwl, 4 * nwl:].copy(),
-                ))
+                blocks.append(self._layers.blocks(k))
 
             dtype_str = "complex64" if self.dtype == torch.complex64 else "complex128"
             results = Parallel(
@@ -1477,17 +2487,14 @@ class FermiArcMap:
                 B     = c_end - c_start
 
                 # Build (B, dim, dim) onsite & hopping blocks. Hamiltonian
-                # construction is intrinsically Python-loop-y in tbmodels,
-                # so we still call it once per k — but the heavy Lopez-Sancho
-                # work that follows is fully batched.
+                # Block construction is per-k either way; the heavy
+                # Lopez-Sancho work that follows is fully batched.
                 onsite_b = torch.empty((B, dim, dim), device=self.device, dtype=self.dtype)
                 hopp_b   = torch.empty((B, dim, dim), device=self.device, dtype=self.dtype)
                 for b, k in enumerate(ks[c_start:c_end]):
-                    Ham_np = self.slab_model.hamilton(list(k))
-                    Ham    = torch.as_tensor(np.asarray(Ham_np),
-                                             device=self.device, dtype=self.dtype)
-                    onsite_b[b] = Ham[2 * nwl:4 * nwl, 2 * nwl:4 * nwl]
-                    hopp_b  [b] = Ham[2 * nwl:4 * nwl, 4 * nwl:]
+                    oH, hH = self._layers.blocks(k)
+                    onsite_b[b] = torch.as_tensor(oH, device=self.device, dtype=self.dtype)
+                    hopp_b  [b] = torch.as_tensor(hH, device=self.device, dtype=self.dtype)
 
                 w_b = torch.full((B,), E_val, device=self.device, dtype=self.dtype)
                 AL, AR = _recursion_torch_batched(
@@ -1552,7 +2559,9 @@ class FermiArcMap:
 def _seekpath_auto_path(
     structure,
     with_time_reversal: bool = True,
-) -> Tuple[List[np.ndarray], List[str]]:
+    symprec: float = 1e-5,
+    angle_tolerance: float = -1.0,
+) -> Tuple[List[np.ndarray], List[str], List[int]]:
     """Use the `seekpath` package to determine a standard high-symmetry path.
 
     Parameters
@@ -1563,16 +2572,28 @@ def _seekpath_auto_path(
         matrix in Å, fractional coordinates, atomic numbers).
     with_time_reversal : bool
         Forwarded to seekpath.get_path.
+    symprec, angle_tolerance : float
+        Symmetry-detection tolerances forwarded to seekpath. MP/API
+        structures often carry truncated lattice parameters; if seekpath
+        detects a lower symmetry than expected (e.g. monoclinic for
+        corundum), retry with a looser `symprec` such as 1e-3.
 
     Returns
     -------
     k_points : list of np.ndarray
-        Fractional k-coordinates of each high-symmetry node in path order.
-        Path discontinuities (segments that aren't connected) are handled
-        by inserting both endpoints — see seekpath documentation.
+        Fractional k-coordinates (in the reciprocal basis of the *input*
+        cell) of each high-symmetry node in path order. At a path
+        discontinuity BOTH endpoints are kept: the previous branch ends on
+        its true final point and the next branch starts on its own first
+        point.
     k_labels : list of str
-        Pretty labels (with "GAMMA" rendered as r"$\\Gamma$") aligned with
-        k_points. Discontinuities appear as "A|B" composite labels.
+        Pretty labels aligned with k_points ("GAMMA" -> Γ, "H_2" -> H
+        with subscript 2, ...).
+    breaks : list of int
+        Indices into k_points of the nodes that OPEN a new branch (node i
+        is discontinuous with node i-1). Pass to
+        `generate_k_path(..., breaks=...)` so each junction gets zero path
+        length and no interpolated samples.
     """
     try:
         import seekpath
@@ -1598,38 +2619,95 @@ def _seekpath_auto_path(
             "(lattice, frac_coords, atomic_numbers) tuple."
         )
 
-    res = seekpath.get_path(struct_tuple, with_time_reversal=with_time_reversal)
+    res = seekpath.get_path(
+        struct_tuple,
+        with_time_reversal=with_time_reversal,
+        symprec=symprec,
+        angle_tolerance=angle_tolerance,
+    )
     point_coords = res["point_coords"]
     path = res["path"]
 
-    def _pretty(label: str) -> str:
-        # Common seekpath label fixes for matplotlib output.
-        if label == "GAMMA":
-            return r"$\Gamma$"
-        return label
+    # seekpath returns k-points as fractional coordinates of ITS standardized
+    # primitive cell, which can differ from the input cell (supercell,
+    # conventional cell, or a different primitive setting) and is expressed in
+    # an "idealized" (rotated) Cartesian frame. Fractional coordinates are
+    # frame-invariant, so the map into the input basis depends only on the
+    # rational cell relation P with  A_prim = P @ A_input  taken WITHOUT
+    # idealization (spglib no_idealize keeps the input frame):
+    #     f_input = f_prim @ inv(P).T
+    # For an input that already IS the standardized primitive cell, P is the
+    # identity and no mapping (and no warning) is needed — regardless of how
+    # the cell is oriented in Cartesian space.
+    basis_map = None
+    try:
+        import spglib
+        prim_if = spglib.standardize_cell(
+            (np.asarray(struct_tuple[0], dtype=float),
+             np.asarray(struct_tuple[1], dtype=float),
+             np.asarray(struct_tuple[2], dtype=int)),
+            to_primitive=True, no_idealize=True, symprec=symprec,
+        )
+    except Exception:
+        prim_if = None
+    if prim_if is not None:
+        P = np.asarray(prim_if[0], dtype=float) @ np.linalg.inv(
+            np.asarray(struct_tuple[0], dtype=float))
+        if not np.allclose(P, np.eye(3), atol=1e-5):
+            basis_map = np.linalg.inv(P).T
+            folded = abs(np.linalg.det(P)) < 1 - 1e-6
+            warnings.warn(
+                "the input cell is not the seekpath-standardized primitive "
+                "cell; the auto k-path was mapped into the input cell's "
+                "reciprocal basis."
+                + (" The input is a supercell of the primitive cell, so the "
+                   "plotted bands are zone-folded." if folded else
+                   " The input uses a different primitive setting; bands are "
+                   "unaffected, only the k-point coordinates were re-expressed.")
+                + " If the detected symmetry looks wrong (truncated lattice "
+                  "parameters), retry with a looser `symprec` (e.g. 1e-3).",
+                stacklevel=2,
+            )
 
-    # Build the flat list. Each segment is (start_label, end_label).
-    # When two consecutive segments don't share an endpoint we insert a
-    # composite label "prev|next" to mark the discontinuity.
+    _GREEK = {"GAMMA": r"\Gamma", "DELTA": r"\Delta",
+              "SIGMA": r"\Sigma", "LAMBDA": r"\Lambda"}
+
+    def _pretty(label: str) -> str:
+        # "GAMMA" -> Γ; "H_2" -> H subscript 2; "SIGMA_0" -> Σ subscript 0.
+        base, _, sub = label.partition("_")
+        if base in _GREEK:
+            core = _GREEK[base]
+        elif sub:
+            core = rf"\mathrm{{{base}}}"
+        else:
+            return label
+        return rf"${core}_{{{sub}}}$" if sub else rf"${core}$"
+
+    def _node(label: str) -> np.ndarray:
+        k = np.asarray(point_coords[label], dtype=float)
+        return k @ basis_map if basis_map is not None else k
+
+    # Build the node list. Each seekpath segment is (start_label, end_label).
+    # When two consecutive segments don't share an endpoint the path is
+    # discontinuous: keep BOTH nodes and record the index of the
+    # branch-opening node in `breaks`. (Merging the pair into one node would
+    # silently replace the true branch endpoint with the next branch's start
+    # and sample the wrong segment — e.g. X–K instead of X–U for fcc.)
     k_points: List[np.ndarray] = []
     k_labels: List[str] = []
+    breaks: List[int] = []
     last_end_label: Optional[str] = None
     for (a, b) in path:
-        a_coord = np.array(point_coords[a])
-        b_coord = np.array(point_coords[b])
-        if last_end_label is None:
-            k_points.append(a_coord)
+        if last_end_label is None or last_end_label != a:
+            if last_end_label is not None:
+                breaks.append(len(k_points))
+            k_points.append(_node(a))
             k_labels.append(_pretty(a))
-        elif last_end_label != a:
-            # Discontinuity — merge with prior label.
-            k_labels[-1] = f"{_pretty(last_end_label)}|{_pretty(a)}"
-            k_points[-1] = a_coord
-        # Always add the segment endpoint.
-        k_points.append(b_coord)
+        k_points.append(_node(b))
         k_labels.append(_pretty(b))
         last_end_label = b
 
-    return k_points, k_labels
+    return k_points, k_labels, breaks
 
 
 class BandStructure:
@@ -1667,8 +2745,12 @@ class BandStructure:
         e_range: Optional[Tuple[float, float]] = None,
         verbose: bool = True,
         linewidth: float = 1.6,
+        breaks: Optional[Sequence[int]] = None,
     ):
-        self.model = _load_model(model_or_path)
+        # Sparse-native: a .npz / SparseHR is diagonalised through SparseHR.Hk
+        # rather than converted to a dense tbmodels model first.
+        self._src = _HSource(model_or_path)
+        self.model = self._src.model            # None for a sparse source
         try:
             # Dense Hamiltonians are fastest for eigvalsh.
             self.model.set_sparse(False)
@@ -1682,6 +2764,11 @@ class BandStructure:
 
         self.k_points    = [np.asarray(p, dtype=float) for p in k_points]
         self.k_labels    = list(k_labels) if k_labels is not None else None
+        self.breaks      = sorted(int(b) for b in breaks) if breaks else []
+        if any(b < 1 or b >= len(self.k_points) for b in self.breaks):
+            raise ValueError(
+                "`breaks` indices must lie in [1, len(k_points) - 1]."
+            )
         self.spacing     = float(spacing)
         self.fermi_level = float(fermi_level)
         self.e_range     = e_range
@@ -1699,20 +2786,28 @@ class BandStructure:
         with_time_reversal: bool = True,
         verbose: bool = True,
         linewidth: float = 1.6,
+        symprec: float = 1e-5,
+        angle_tolerance: float = -1.0,
     ) -> "BandStructure":
         """Build a BandStructure whose k-path is determined by `seekpath`.
 
         `structure` is forwarded to `_seekpath_auto_path` — either a
         pymatgen.Structure or the (lattice, frac_coords, atomic_numbers)
-        tuple seekpath accepts directly.
+        tuple seekpath accepts directly. `symprec` / `angle_tolerance` are
+        seekpath's symmetry-detection tolerances (loosen symprec to ~1e-3
+        for structures with truncated lattice parameters).
         """
-        k_points, k_labels = _seekpath_auto_path(
-            structure, with_time_reversal=with_time_reversal,
+        k_points, k_labels, breaks = _seekpath_auto_path(
+            structure,
+            with_time_reversal=with_time_reversal,
+            symprec=symprec,
+            angle_tolerance=angle_tolerance,
         )
         return cls(
             model_or_path,
             k_points    = k_points,
             k_labels    = k_labels,
+            breaks      = breaks,
             spacing     = spacing,
             fermi_level = fermi_level,
             e_range     = e_range,
@@ -1725,7 +2820,10 @@ class BandStructure:
         # Path length is computed in fractional reciprocal coordinates
         # (same units as the user-supplied k_points). N_path is sized
         # so every segment gets at least `ceil(L_seg / spacing)` samples.
+        # Junction segments (discontinuities) contribute no length.
+        break_set = set(self.breaks)
         lengths = [
+            0.0 if (i + 1) in break_set else
             float(np.linalg.norm(self.k_points[i + 1] - self.k_points[i]))
             for i in range(len(self.k_points) - 1)
         ]
@@ -1737,7 +2835,18 @@ class BandStructure:
             print(f"[bands] path total length = {total_len:.4f}  "
                   f"-> N_path = {N_path} samples (spacing = {self.spacing})")
 
-        k_vec, k_dist, k_node = generate_k_path(self.k_points, N_path)
+        # Cartesian reciprocal vectors normalize the x-axis and the
+        # per-segment sample budget, so segment widths and band slopes
+        # (effective masses) are not distorted by the fractional-coordinate
+        # metric in anisotropic cells.
+        rec_vecs = getattr(self.model, "reciprocal_lattice", None)
+        if rec_vecs is None and self._src.uc is not None:
+            # A SparseHR carries `cell`, not a reciprocal_lattice attribute.
+            rec_vecs = _reciprocal_lattice(np.asarray(self._src.uc))
+
+        k_vec, k_dist, k_node, sample_breaks = generate_k_path(
+            self.k_points, N_path, rec_vecs=rec_vecs, breaks=self.breaks,
+        )
 
         # ---- Sweep the path ----
         # tbmodels.Model.eigenval returns a 1-D array of eigenvalues for
@@ -1745,20 +2854,21 @@ class BandStructure:
         rows = []
         iter_ks = tqdm(k_vec, desc="Band structure") if self.verbose else k_vec
         for k in iter_ks:
-            ev = np.asarray(self.model.eigenval(k=np.asarray(k, dtype=float)))
-            rows.append(ev)
+            rows.append(self._src.eigvals(np.asarray(k, dtype=float)))
         eigenvalues = np.array(rows) - self.fermi_level
 
         # ---- Figure ----
-        figure = self._make_figure(k_dist, k_node, eigenvalues)
+        figure = self._make_figure(k_dist, k_node, eigenvalues, sample_breaks)
 
         return BandStructureResult(
-            k_vec       = k_vec,
-            k_dist      = k_dist,
-            k_node      = k_node,
-            k_labels    = self.k_labels or [],
-            eigenvalues = eigenvalues,
-            figure      = figure,
+            k_vec         = k_vec,
+            k_dist        = k_dist,
+            k_node        = k_node,
+            k_labels      = self.k_labels or [],
+            eigenvalues   = eigenvalues,
+            figure        = figure,
+            breaks        = list(self.breaks),
+            sample_breaks = [int(s) for s in sample_breaks],
         )
 
     # ---- Plot helper (separated so callers can re-plot from raw data) ----
@@ -1767,16 +2877,33 @@ class BandStructure:
         k_dist: np.ndarray,
         k_node: np.ndarray,
         eigenvalues: np.ndarray,
+        sample_breaks: Sequence[int] = (),
     ) -> Figure:
         fig, ax = plt.subplots(figsize=(8, 6))
         # Plot every band as a separate line. Default line width matches the
         # WannierTools gnuplot bulkek convention (`w lp lw 2`) for a bolder,
         # publication-style band plot; override via BandStructure(linewidth=...).
         lw = self.linewidth
+        # Draw each continuous branch separately so lines break at path
+        # discontinuities instead of connecting unrelated k-points.
+        bounds = [0] + [int(s) for s in sample_breaks] + [eigenvalues.shape[0]]
         for b in range(eigenvalues.shape[1]):
-            ax.plot(k_dist, eigenvalues[:, b], lw=lw, c="k", alpha=1.0)
+            for s, e in zip(bounds[:-1], bounds[1:]):
+                ax.plot(k_dist[s:e], eigenvalues[s:e, b], lw=lw, c="k", alpha=1.0)
+        # Merge tick labels at zero-width junctions ("U|K"): the junction pair
+        # shares a single x position and a single composite tick.
+        break_set = set(self.breaks)
+        labels = self.k_labels or [""] * len(k_node)
+        tick_x:   List[float] = []
+        tick_lab: List[str] = []
+        for j, x in enumerate(k_node):
+            if j in break_set and tick_x:
+                tick_lab[-1] = f"{tick_lab[-1]}|{labels[j]}"
+            else:
+                tick_x.append(float(x))
+                tick_lab.append(labels[j])
         # Vertical separator at every high-symmetry node
-        for x in k_node:
+        for x in tick_x:
             ax.axvline(x, color="0.6", lw=0.8, ls="--")
         # E_F reference line — solid and as bold as the bands (gnuplot `0 w l lw 2`)
         ax.axhline(0.0, color="red", lw=lw, ls="-")
@@ -1784,8 +2911,8 @@ class BandStructure:
         if self.e_range is not None:
             ax.set_ylim(*self.e_range)
         if self.k_labels:
-            ax.set_xticks(k_node)
-            ax.set_xticklabels(self.k_labels, fontsize=14)
+            ax.set_xticks(tick_x)
+            ax.set_xticklabels(tick_lab, fontsize=14)
         ax.set_ylabel(r"$E - E_F$ (eV)", fontsize=14)
         ax.grid(alpha=0.2, axis="y")
         plt.close(fig)
@@ -1806,6 +2933,8 @@ def bulk_band_structure(
     verbose: bool = True,
     with_time_reversal: bool = True,
     linewidth: float = 1.6,
+    symprec: float = 1e-5,
+    breaks: Optional[Sequence[int]] = None,
 ):
     """Compute the bulk band structure of a tight-binding model along a k-path.
 
@@ -1817,8 +2946,10 @@ def bulk_band_structure(
 
       * AUTO  (`auto=True`): the high-symmetry path is determined by
         `seekpath` from a `structure` argument (pymatgen.Structure or a
-        seekpath-format tuple).
+        seekpath-format tuple)::
+
             bulk_band_structure(model, auto=True, structure=mp_structure)
+
 
     Parameters
     ----------
@@ -1849,6 +2980,15 @@ def bulk_band_structure(
         Toggle the tqdm progress bar.
     with_time_reversal : bool
         Passed to seekpath in auto mode.
+    symprec : float, default 1e-5
+        seekpath symmetry-detection tolerance (auto mode). Loosen to ~1e-3
+        for structures whose lattice parameters were truncated (common for
+        MP/API structures) if the detected symmetry looks wrong.
+    breaks : sequence of int, optional
+        Manual mode only: node indices that open a new (discontinuous)
+        branch of the path. Each junction gets zero x-width, a merged
+        "A|B" tick, and no line is drawn across it. In auto mode the
+        breaks come from seekpath.
     linewidth : float, default 1.6
         Band line width (and E_F reference line width). The default matches
         the WannierTools gnuplot bulkek convention (`w lp lw 2`) for a bolder,
@@ -1871,6 +3011,7 @@ def bulk_band_structure(
             with_time_reversal = with_time_reversal,
             verbose            = verbose,
             linewidth          = linewidth,
+            symprec            = symprec,
         )
     else:
         if k_points is None:
@@ -1882,6 +3023,7 @@ def bulk_band_structure(
             model_or_path,
             k_points    = k_points,
             k_labels    = k_labels,
+            breaks      = breaks,
             spacing     = spacing,
             fermi_level = fermi_level,
             e_range     = e_range,

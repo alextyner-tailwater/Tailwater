@@ -3,8 +3,16 @@ Fermi alignment for semiconductors and insulators
 
 For any material with a band gap — semiconductors, insulators,
 topological insulators — it's natural to anchor the energy scale so
-the **valence band maximum (VBM)** sits at zero. The 0.4.0 release
-adds two helpers for exactly this:
+the **valence band maximum (VBM)** sits at zero.
+
+.. note::
+
+   Gapped systems are **served VBM-referenced already**, so re-anchoring is
+   usually unnecessary. This page is for models from elsewhere, or when you want
+   to anchor to a Fermi level you determined yourself. What still matters on
+   every model is how the edges are *measured* — see "How VBM is identified".
+
+Two helpers:
 
 * :func:`~tailwater.compute_band_edges` — measures where the VBM,
   CBM, and gap fall on a uniform k-mesh.
@@ -13,8 +21,9 @@ adds two helpers for exactly this:
 
 After ``align_to_vbm``, every downstream calculator (``BulkDOS``,
 ``SurfaceSpectralDensity``, ``SurfaceGreensFunction``,
-``FermiArcMap``, ``BandStructure``) automatically sees the band edge
-at zero — no per-calculator flags needed.
+``FermiArcMap``, ``BandStructure``) sees the band edge at zero — no
+per-calculator flags needed. The shifted model comes back as the same type you
+passed in: a ``SparseHR`` stays sparse.
 
 
 Why this matters
@@ -40,13 +49,15 @@ For a non-metal like Bi\ :sub:`2`\ Se\ :sub:`3` (~0.18 eV bulk gap):
 
 .. code-block:: python
 
-    from tailwater import tb_model, align_to_vbm, BulkDOS, bulk_band_structure
+    from tailwater import align_to_vbm, BulkDOS, bulk_band_structure
 
-    model = tb_model.load("wannier90_hr.hdf5")
-    model = align_to_vbm(model)               # VBM is now exactly at E = 0
+    # Gapped output is served VBM-referenced already, so this step is usually
+    # unnecessary. Use it to re-anchor a model from elsewhere, or with an
+    # explicit fermi_level= from your own DFT run.
+    model = align_to_vbm("wannier90_hr.npz")  # SparseHR in -> SparseHR out
 
-    # All downstream calculators inherit the new zero — no extra args needed:
-    dos = BulkDOS(model, energies=(-3, 3), k_mesh=(8, 8, 8)).run()
+    # Calculators read the sparse model directly — no HDF5 needed:
+    dos = BulkDOS("wannier90_hr.npz", energies=(-3, 3), k_mesh=(8, 8, 8)).run()
     dos.figure.savefig("bulk_dos.png")
 
     fig = bulk_band_structure(
@@ -67,7 +78,8 @@ If you'd like to see the gap before deciding to align:
 
     from tailwater import compute_band_edges
 
-    edges = compute_band_edges(model)
+    edges = compute_band_edges("wannier90_hr.npz")   # add n_occ= when the
+                                                     # zero may not be in the gap
     # -> {"vbm": -0.139, "cbm": 0.040, "gap": 0.179, "is_metal": False}
 
     print(f"VBM = {edges['vbm']:+.4f} eV    CBM = {edges['cbm']:+.4f} eV")
@@ -80,20 +92,39 @@ Detection runs on a uniform 4×4×4 k-mesh by default; pass
 How VBM is identified
 ---------------------
 
-The heuristic is intentionally simple. Assuming the model's existing
-zero is somewhere inside the gap (the Tailwater training
-convention), ``compute_band_edges`` diagonalises :math:`H(\mathbf{k})`
-on the k-mesh, collects every eigenvalue across every k-point, then
-reports:
+``compute_band_edges`` diagonalises :math:`H(\mathbf{k})` on the k-mesh,
+collects every eigenvalue across every k-point, then reports:
 
-* ``vbm = max(eigs < 0)`` — the negative eigenvalue closest to zero,
-* ``cbm = min(eigs > 0)`` — the positive eigenvalue closest to zero,
+* ``vbm = max(eigs <= ref_tol)`` — the highest eigenvalue at or below the reference,
+* ``cbm = min(eigs > ref_tol)`` — the lowest above it,
 * ``gap = cbm - vbm``,
 * ``is_metal = gap <= 0``.
 
-This avoids needing to know how many bands are occupied — a number
-that's awkward to source for Wannier-projected models, especially
-under spin–orbit coupling.
+The ``ref_tol`` (default ``1e-5`` eV) is not cosmetic. A strict sign test breaks
+exactly when the zero coincides with a band edge — which is the normal case
+here, since gapped output is VBM-referenced: half the degenerate partners of the
+VBM land microscopically *above* zero and get read as conduction states. On MgSe
+that turned a 2.29 eV gap into 0.001 eV.
+
+**When the zero may not lie inside the gap, pass ``n_occ``.** The rule above
+reports the two states bracketing the reference, which is the band gap only if
+the reference sits in the gap. On a Si model whose zero falls inside the valence
+manifold it returns a confident 0.60 eV between two *valence* states, where
+``n_occ=8`` gives the true 0.34 eV:
+
+.. code-block:: python
+
+    compute_band_edges("wannier90_hr.npz", k_mesh=(6, 6, 6), n_occ=8)
+
+Filling is awkward to source for Wannier-projected models under spin-orbit
+coupling, which is why it is optional — but :func:`tailwater.fermi.fermi_from_Hk`
+and :func:`tailwater.fermi.occupied_from_target` exist to derive it, and the
+band-index boundary is the only definition that is right regardless of where the
+zero sits.
+
+On a metal, a finite mesh almost never samples the exact crossing, so a small
+spurious gap survives and shrinks only slowly (bulk Sb: 0.24 eV at 4³, 0.02 eV at
+12³). Treat gaps below ~0.1 eV as metallic rather than trusting ``is_metal``.
 
 
 Metals
@@ -149,10 +180,10 @@ Worked patterns
 
 .. code-block:: python
 
-    from tailwater import tb_model, align_to_vbm, BulkDOS
+    from tailwater import BulkDOS
 
-    model = align_to_vbm(tb_model.load("wannier90_hr.hdf5"))
-    dos = BulkDOS(model, energies=(-3, 3), k_mesh=(12, 12, 12)).run()
+    # states/eV per cell; run() prints the sum rule against num_wann
+    dos = BulkDOS("wannier90_hr.npz", energies=(-3, 3), k_mesh=(12, 12, 12)).run()
     dos.figure.savefig("bulk_dos.png")
 
 **Surface Green's function near the band edge:**
@@ -160,9 +191,10 @@ Worked patterns
 .. code-block:: python
 
     import numpy as np
-    from tailwater import tb_model, align_to_vbm, SurfaceGreensFunction
+    from tailwater import as_tbmodels, SurfaceGreensFunction
 
-    model = align_to_vbm(tb_model.load("wannier90_hr.hdf5"))
+    # SurfaceSpectralDensity still builds its slab with tbmodels, so convert here
+    model = as_tbmodels("wannier90_hr.npz")
     sgf = SurfaceGreensFunction(
         model,
         surface=np.eye(3),

@@ -1,85 +1,74 @@
-tailwater
+Tailwater
 =========
 
-**Client + post-processing toolkit for the Tailwater Wannier-Hamiltonian inference API.**
+.. rst-class:: tw-lede
 
-``tailwater`` lets you upload a crystal structure to the Tailwater API,
-receive a tight-binding Hamiltonian, optionally fine-tune the output
-heads on customer-side targets, and run band-structure / DOS /
-surface-state analyses locally — all from one pip-installable package.
+   Tailwater gives you a Wannier tight-binding Hamiltonian for any crystal structure in seconds, predicted by a
+   machine-learned model trained on DFT. This Python package sends your structures to the Tailwater service and
+   turns the Hamiltonians it returns into band structures, densities of states, transport, optical and dielectric
+   response, phonon coupling and more, on your own computer.
 
 .. code-block:: bash
 
-    pip install tailwater
-
-----
-
-Three workflow layers
----------------------
-
-.. list-table::
-   :widths: 25 75
-   :header-rows: 1
-
-   * - Layer
-     - What you get
-   * - :doc:`HTTP client <api/client>`
-     - ``tw_api_call`` / ``SparseHR`` / ``tb_model`` — upload a pymatgen
-       ``Structure`` and receive the tight-binding model (a sparse
-       ``.npz`` by default; small systems auto-converted to HDF5) +
-       parsed ``.win`` file, or any intermediate inference artifact.
-   * - :doc:`Subspace projection <api/finetune_heads>`
-     - ``subspace_projection`` — fine-tune the output heads to reproduce
-       the predicted Hamiltonian's eigenvalues in a narrow near-Fermi
-       window (a compact, downfolded model).
-   * - :doc:`Post-processing <api/wannier_wizard>`
-     - ``BulkDOS`` / ``SurfaceGreensFunction`` / ``FermiArcMap`` /
-       ``BandStructure`` — band-structure, DOS, surface-state, and
-       Fermi-arc analyses on the HDF5 model.
-   * - :doc:`Surface charge density <api/surface_charge>`
-     - ``surface_charge_density`` — real-space surface charge-density
-       heat maps of a general ``(hkl)`` slab, from any Wannier
-       ``H(R)`` (Tailwater HDF5 or DFT ``wannier90_hr.dat``).
-
-----
-
-Quick start
------------
+   pip install tailwater
 
 .. code-block:: python
 
-    from pymatgen.core import Structure
-    from tailwater import tw_api_call, subspace_projection, as_tbmodels, SurfaceGreensFunction
+   import tailwater as tw
 
-    structure = Structure.from_file("MyMaterial.cif")
+   mat = tw.Material.from_file("Si.cif", client=tw.Client())
+   mat.compute()                        # one call to the Tailwater service
+   mat.bands(project="element").plot()  # fat bands along the automatic path
+   mat.dos(mesh=16).plot()              # density of states
 
-    # 1) One API call, one credit — embeddings.pt + sparse wannier90_hr.npz
-    paths = tw_api_call(structure, "user", "pw", "./outputs", "my_mat",
-                        project=True)
+New to Tailwater? Start with :doc:`installation`, then work through :doc:`quickstart`. It takes about ten minutes.
 
-    # 2) Fine-tune heads to the Hamiltonian's eigenvalues in [-2, 2] eV of E_F
-    subspace_projection(
-        start_lr=1e-4, end_lr=1e-5, num_epochs=20,
-        energy_range=(-2.0, 2.0), decay_sigma=0.5,
-        device="cpu",
-        save_path="./projection_out",
-        embed_path=paths["embeddings"],
-        hr_npz_path=paths["npz"],
-    )
+What you can do
+---------------
 
-    # 3) Surface Green's function (Lopez-Sancho).
-    #    n_jobs=-1 fans the k-points across every CPU core for a 3-10x
-    #    speedup; see :doc:`performance` for the full story.
-    import numpy as np
-    model  = as_tbmodels(paths["npz"])   # dense tbmodels.Model from the sparse .npz
-    result = SurfaceGreensFunction(
-        model, surface=np.eye(3),
-        energies=np.linspace(-1, 1, 201),
-        k_path=[[0, 0.5, 0], [0, 0, 0], [0.333, 0.333, 0]],
-        k_labels=["M", r"$\Gamma$", "K"],
-        n_jobs=-1,
-    ).run()
-    result.figure_top.savefig("surface_top.png")
+.. raw:: html
+
+   <div class="tw-cards">
+     <div class="tw-card"><h4><a href="guide_hamiltonians.html">Get Hamiltonians</a></h4>
+       <p>Send structures to the service, reuse results without spending credits, compare models.</p></div>
+     <div class="tw-card"><h4><a href="guide_electronic_structure.html">Electronic structure</a></h4>
+       <p>Band structures, projected DOS, effective masses, Fermi surfaces and bonding analysis.</p></div>
+     <div class="tw-card"><h4><a href="guide_surfaces.html">Surfaces</a></h4>
+       <p>Surface spectral functions, surface states and Fermi-arc maps for any (hkl) facet.</p></div>
+     <div class="tw-card"><h4><a href="guide_supercells.html">Supercells and defects</a></h4>
+       <p>Slabs, wires, vacancies, substitutions and disorder, built from the bulk Hamiltonian.</p></div>
+     <div class="tw-card"><h4><a href="guide_interfaces.html">Interfaces</a></h4>
+       <p>Band alignment, interface dipoles and polar fields in heterostructures.</p></div>
+     <div class="tw-card"><h4><a href="guide_transport.html">Transport</a></h4>
+       <p>Conductivity, Hall and spin-Hall response, and ballistic quantum transport through devices.</p></div>
+     <div class="tw-card"><h4><a href="guide_optics_dielectric.html">Optics and dielectrics</a></h4>
+       <p>Optical conductivity, dielectric functions, Born effective charges and static permittivity.</p></div>
+     <div class="tw-card"><h4><a href="guide_phonons_eph.html">Phonons and electron–phonon</a></h4>
+       <p>Phonons from machine-learned potentials, coupling strength, Tc and resistivity.</p></div>
+     <div class="tw-card"><h4><a href="guide_hubbard.html">Correlated materials</a></h4>
+       <p>Static Hubbard U and U + V corrections for transition-metal compounds.</p></div>
+     <div class="tw-card"><h4><a href="guide_finetuning.html">Fine-tuning</a></h4>
+       <p>Fit the model to your own DFT results, or to an energy window of interest.</p></div>
+     <div class="tw-card"><h4><a href="exporting_models.html">Export</a></h4>
+       <p>Write Wannier90, tbmodels, PythTB, Kwant and pybinding models.</p></div>
+     <div class="tw-card"><h4><a href="desktop_app_equivalents.html">Desktop app</a></h4>
+       <p>Find the Python equivalent of every tab in the Tailwater desktop app.</p></div>
+   </div>
+
+How it works
+------------
+
+Tailwater has two parts:
+
+- **The Tailwater service** predicts the Hamiltonian. You send a structure; it returns the Hamiltonian in a
+  localized orbital basis (s, p and d orbitals on every atom, with spin–orbit coupling included). Each prediction
+  uses one credit from your account.
+- **This package** does everything else locally: it reads the Hamiltonian and computes the properties you need.
+  It keeps a cache of every Hamiltonian you have computed, so re-running an analysis never spends credits twice.
+
+The energy zero of every Hamiltonian is the Fermi level for metals and the top of the valence band for
+semiconductors and insulators, so results from different materials line up without extra steps. See
+:doc:`concepts` for the details.
 
 
 .. toctree::
@@ -88,37 +77,44 @@ Quick start
    :hidden:
 
    installation
+   account
    quickstart
+   concepts
+
+.. toctree::
+   :maxdepth: 2
+   :caption: User guide
+   :hidden:
+
+   guide_hamiltonians
+   guide_electronic_structure
+   guide_surfaces
+   guide_supercells
+   guide_interfaces
+   guide_transport
+   guide_optics_dielectric
+   guide_phonons_eph
+   guide_hubbard
+   guide_finetuning
+   exporting_models
+   desktop_app_equivalents
+   performance
    examples
 
-
 .. toctree::
    :maxdepth: 2
-   :caption: Guides
+   :caption: Reference
    :hidden:
 
-   fermi_alignment
-   fermi_arcs
-   exporting_models
-   performance
-
+   reference_api
+   conventions
+   references
+   glossary
+   troubleshooting
 
 .. toctree::
-   :maxdepth: 2
-   :caption: API reference
+   :maxdepth: 1
+   :caption: Release notes
    :hidden:
 
-   api/client
-   api/finetune_heads
-   api/hr_export
-   api/wannier_wizard
-   api/surface_charge
-   api/constants
-
-
-Indices and tables
-==================
-
-* :ref:`genindex`
-* :ref:`modindex`
-* :ref:`search`
+   changelog
