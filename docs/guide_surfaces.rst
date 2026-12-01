@@ -45,6 +45,8 @@ Bright features that do not appear in the bulk bands are surface states.
      - Effect
    * - ``energies``
      - The energy grid (eV).
+   * - ``path``
+     - Your own k-path instead of the automatic one, as in the desktop app's custom path (see below).
    * - ``N_path``
      - Number of k-points along the path (default 101).
    * - ``thickness``
@@ -55,8 +57,21 @@ Bright features that do not appear in the bulk bands are surface states.
    * - ``n_jobs=-1``
      - Spread the k-points over all CPU cores; usually 3 to 10 times faster.
 
+To choose the k-points yourself, pass ``path``: labelled points in fractional coordinates (k1, k2) of the surface
+cell's reciprocal lattice, the same numbers the desktop app's custom path uses. ``surface_frame`` gives the automatic
+path in the same coordinates, so it is a good starting point:
+
+.. code-block:: python
+
+   path = [("X", (0.5, 0)), ("Γ", (0, 0)), ("M", (0.5, 0.5))]
+   res = mat.surface((0, 0, 1), method="gf", energies=np.linspace(-2, 2, 201), path=path, N_path=151)
+
+Points can also be dictionaries (``{"label": "Γ", "k": [0, 0]}``, as ``surface_frame`` returns them) or plain
+``(k1, k2)`` pairs without labels. ``path`` works with ``method="gf"`` and ``method="kpm"``.
+
 For large cells, ``method="kpm"`` computes the surface density of states of a finite slab of ``LZ`` cells with the
-kernel polynomial method, using ``energies=(emin, emax)``.
+kernel polynomial method. ``energies`` can be ``(emin, emax)`` or the same grid you would pass to ``"gf"``, such
+as ``np.linspace(-2, 2, 101)``; with a grid, the spectrum is returned on exactly those energies.
 
 .. admonition:: Please cite
    :class: tw-cite

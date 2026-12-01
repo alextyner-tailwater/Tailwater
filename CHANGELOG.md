@@ -3,6 +3,57 @@
 All notable changes to the `tailwater` package. This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.2] - 2026-12-01
+
+### Added
+
+- **Custom surface k-paths.** ``Material.surface(..., path=[("X", (0.5, 0)), ("Γ", (0, 0)), ("M", (0.5, 0.5))])``
+  replaces the automatic surface path, like the desktop app's custom path: fractional (k1, k2) in the surface cell's
+  reciprocal basis, for ``method="gf"`` and ``"kpm"``. Points may also be ``{"label", "k"}`` dictionaries (as
+  ``surface_frame`` returns them) or unlabelled pairs; ``k_path=`` / ``k_labels=`` work too (before, they raised a
+  duplicate-argument error).
+- **The desktop app's options from Python.** ``Material`` methods accept the app's argument names and settings:
+  ``dos`` (``kmesh``, ``engine``, ``kpm_nc``, ``kpm_nv``; ``vacuum_axes`` can now be given), ``ldos`` (``emin``/``emax``,
+  ``kmesh``, ``engine``, ``kpm_nc``, ``kpm_nv``), ``cohp`` (``emin``/``emax``), ``bands`` (``nodes``,
+  ``density_scale`` = the app's density setting, and the app's ``{"by": ..., "atoms": [...]}`` projection),
+  ``surface`` (``emin``/``emax``/``n_energies``, default -2..2 eV in 201 steps; ``layers``, ``moments``, ``probes``,
+  ``iterations``, ``eta``, ``n_path``; ``nk`` for Fermi-arc maps), ``transport`` ("kpm_cond" / "kpm_optcond",
+  ``kpm_nc``/``kpm_nv``, ``emin``/``emax``/``n_e``, ``wmin``/``wmax``/``n_w``, a k-mesh list for KPM), ``hubbard``
+  (``u_eff``, ``nelectrons``, ``v_pairs``, ``restart=True``; slab vacuum axes found automatically), ``eph``
+  (``fd_step``, ``api_parallel``, ``T_min``/``T_max``/``T_step``) and ``dielectric`` (``eps_inf``, ``eps_inf_value``,
+  ``soft_modes``, ``soft_threshold_cm``).
+- **``Material.relax()`` and ``Material.phonons()``** with MACE-MH-1 (``head``), your own MACE file or a Python
+  calculator, as in the app (defaults: ``omat_pbe`` head, FIRE).
+- **Derived materials:** ``derive_supercell(region=..., hamiltonian="model", name=...)``; ``name=`` on
+  ``derive_defects`` and ``derive_substitution``.
+- ``hubbard.run(initial=...)`` restarts the variational and U + V solvers.
+- **Held-out test of a fine-tuned head:** ``tailwater.dft.test_head(test_dir, head, client, e_lo, e_hi,
+  target="wannier" | "eigenvalues")``, the desktop app's *Test on held-out set*. It compares bands with each
+  material's reference Wannier Hamiltonian, or eigenvalues with DFT runs, inside the energy window, optionally also
+  without the head, and returns a ``HeldOutResult`` with the MAE per material and for the set, ``summary()`` and
+  ``plot()``.
+
+### Changed
+
+- ``Material.subspace`` now stores the projected Hamiltonian as ``h["projected"]`` (as documented) and uses the app's
+  defaults (100 epochs, ``decay_sigma`` 0.5 eV).
+- ``Material.derive_defects`` applies on-site shifts and disorder before removing atoms, so every index refers to the
+  original atoms (as in the app); shifts without a Hamiltonian now raise instead of being dropped.
+- ``Material.eph``, ``dielectric`` and ``born_charges`` take ``hamiltonian=`` (before, it raised a duplicate-argument
+  error), default to an uncut-Hamiltonian client when none is set, and ``eph`` writes to ``workdir/eph_fd`` so
+  ``result.rho(...)`` works. ``Material.long_range`` warns when the Hamiltonian has no long-range latents.
+- ``Material.compute(workdir=...)`` and ``Material.negf_device(structure=...)`` no longer raise duplicate-argument
+  errors.
+
+## [0.14.1] - 2026-12-01
+
+### Fixed
+
+- **KPM surface spectra took only the first two energies.** ``Material.surface(..., method="kpm")`` and
+  ``SurfaceSpectralDensity`` read ``energies`` as ``(emin, emax)``, so a grid such as ``np.linspace(-2, 2, 101)`` was
+  cut to its first two points (-2 to -1.96 eV). Both forms now work: ``(emin, emax)`` as before, or a grid like the
+  ``"gf"`` method takes, in which case the spectrum is returned on exactly that grid.
+
 ## [0.14.0] - 2026-11-30
 
 ### Highlights

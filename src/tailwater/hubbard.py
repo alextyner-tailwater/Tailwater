@@ -63,7 +63,7 @@ class HubbardResult:
 def run(hr, structure=None, U: Optional[Dict[str, float]] = None, n_electrons: Optional[int] = None, mesh: int = 6,
         kT: float = 0.02, seed: str = "none", seed_eV: float = 0.2, maxiter: int = 200, tol: float = 1e-5,
         mixing: float = 0.3, vacuum_axes=(), initial_potentials=None, folder=None, log=None, V=None,
-        solver: str = "auto"):
+        solver: str = "auto", initial=None):
     """Self-consistent static U on every atom of the elements in ``U`` (eV, U_eff > 0, d shells only).
 
     seed : "none" (start paramagnetic) or "ferro" (break spin symmetry with a ``seed_eV`` exchange kick on the
@@ -74,19 +74,21 @@ def run(hr, structure=None, U: Optional[Dict[str, float]] = None, n_electrons: O
     solver : "auto" (default) runs the Anderson-mixing SCF and, if it does not converge within ``maxiter``, the
         variational solver of :mod:`tailwater.hubbard_uv` (L-BFGS on the same functional; the desktop app's
         default), whose ``HubbardUVResult`` is then returned. "mixing" never falls back; "variational" skips the
-        mixing SCF."""
+        mixing SCF.
+    initial : restart the variational / U + V solver from a previous run's state
+        (``HubbardUVResult.state``, i.e. ``(p, t)``)."""
     if solver not in ("auto", "mixing", "variational"):
         raise ValueError(f"solver must be 'auto', 'mixing' or 'variational', got {solver!r}")
     if solver == "variational" and not V:
         from . import hubbard_uv
         return hubbard_uv.run(hr, structure, U=U, V=None, n_electrons=n_electrons, mesh=mesh, kT=kT, seed=seed,
                               seed_eV=seed_eV, maxiter=max(int(maxiter), 240), tol=tol, vacuum_axes=vacuum_axes,
-                              folder=folder, log=log)
+                              folder=folder, log=log, initial=initial)
     if V:
         from . import hubbard_uv
         return hubbard_uv.run(hr, structure, U=U, V=V, n_electrons=n_electrons, mesh=mesh, kT=kT, seed=seed,
                               seed_eV=seed_eV, maxiter=max(int(maxiter), 240), tol=tol, vacuum_axes=vacuum_axes,
-                              folder=folder, log=log)
+                              folder=folder, log=log, initial=initial)
     from .conventions import kmesh
     log = log or (lambda *_: None)
     hr = as_hr(hr)
@@ -131,7 +133,7 @@ def run(hr, structure=None, U: Optional[Dict[str, float]] = None, n_electrons: O
         from . import hubbard_uv
         return hubbard_uv.run(hr, structure, U=U, V=None, n_electrons=n_electrons, mesh=mesh, kT=kT, seed=seed,
                               seed_eV=seed_eV, maxiter=max(int(maxiter), 240), tol=tol, vacuum_axes=vacuum_axes,
-                              folder=folder, log=log)
+                              folder=folder, log=log, initial=initial)
     corrected = None
     if r["converged"]:
         corrected = add_onsite_potential(hr, v)

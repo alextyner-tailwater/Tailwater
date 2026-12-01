@@ -22,7 +22,7 @@ it is used. Heavy optional pieces raise an ImportError naming the extra to insta
 """
 import importlib as _importlib
 
-__version__ = "0.14.0"
+__version__ = "0.14.2"
 
 # name -> submodule (relative). Every name here is importable as `from tailwater import name`.
 _EXPORTS = {
