@@ -146,7 +146,8 @@ passing neural networks for fast and accurate force fields", *Adv. Neural Inf. P
 .. _ref-mace-mh1:
 
 **MACE-MH-1 foundation model.** The MACE foundation models, https://github.com/ACEsuit/mace-foundations. Please cite
-the model as described there, together with :ref:`MACE <ref-mace>`.
+the model as described there, together with :ref:`MACE <ref-mace>`. MACE-MH-1 is released under the `Academic Software
+License <https://github.com/gabor1/ASL>`_, for non-commercial academic research only (:ref:`details <mace-mh1-licence>`).
 
 .. _ref-r2scan:
 

@@ -33,7 +33,9 @@ Some features rely on larger scientific packages. Install them only if you need 
    * - ``pip install "tailwater[phonons]"``
      - Phonons, electron–phonon coupling and Born effective charges (phonopy and spglib).
    * - ``pip install "tailwater[mace]"``
-     - Machine-learned interatomic potentials (MACE) for phonons and relaxation. Any ASE calculator also works.
+     - The MACE software for machine-learned interatomic potentials, used for phonons and relaxation. Any ASE
+       calculator also works. The models have their own licences: MACE-MH-1 is for non-commercial academic research
+       only (:ref:`details <mace-mh1-licence>`).
    * - ``pip install "tailwater[negf]"``
      - Kwant, for quantum transport through devices. Kwant installs more easily from conda-forge (below).
    * - ``pip install "tailwater[seekpath]"``

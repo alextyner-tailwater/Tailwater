@@ -62,7 +62,8 @@ Glossary
       by the service.
 
    MLIP
-      Machine-learned interatomic potential, such as MACE-MH-1, used for phonons and relaxation.
+      Machine-learned interatomic potential, used for phonons and relaxation. Each potential has its own licence;
+      see the :ref:`note on MACE-MH-1 <mace-mh1-licence>`.
 
    SCPH
       Self-consistent phonons: renormalizes soft vibrational modes at finite temperature.
