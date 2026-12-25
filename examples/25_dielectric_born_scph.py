@@ -6,7 +6,8 @@ import tailwater as tw
 from tailwater import dielectric, mlip, phonons
 
 client = tw.Client(hop_threshold=-1.0)                       # uncut H (every element kept)
-calc = mlip.mh1_calculator(head="matpes_r2scan")             # or any ASE calculator
+# MACE-MH-1: non-commercial academic research only (https://github.com/gabor1/ASL). Otherwise use any other ASE calculator.
+calc = mlip.mh1_calculator(head="matpes_r2scan")
 atoms = tw.structure.read("TiO2_rutile.cif")
 
 ph = phonons.gamma_phonons(atoms, calc, supercell=(3, 3, 4), relax="atoms")

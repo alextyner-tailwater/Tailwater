@@ -38,14 +38,19 @@ For an insulator, the static dielectric constant is the sum of an electronic par
 - :math:`\varepsilon_\text{ionic}` comes from the polar phonon modes and the Born effective charges.
 
 :func:`tailwater.dielectric.static` computes both. It needs the zone-centre phonons, which you can obtain from a
-machine-learned potential or import from DFT:
+machine-learned potential or import from DFT. The example uses MACE-MH-1:
+
+.. warning::
+
+   MACE-MH-1 is licensed for non-commercial academic research only (:ref:`details <mace-mh1-licence>`). For any other
+   use, replace ``calc`` with a potential whose licence allows it, or import phonons from DFT.
 
 .. code-block:: python
 
    from tailwater import dielectric, mlip, phonons
 
    client = tw.Client(hop_threshold=-1.0)                     # Born charges need the uncut Hamiltonian
-   calc = mlip.mh1_calculator(head="matpes_r2scan")
+   calc = mlip.mh1_calculator(head="matpes_r2scan")           # academic, non-commercial use only
    atoms = tw.structure.read("GaAs.cif")
 
    ph = phonons.gamma_phonons(atoms, calc, supercell=(3, 3, 3), relax="atoms")

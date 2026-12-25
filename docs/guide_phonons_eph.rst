@@ -8,19 +8,45 @@ metals. These calculations need the ``[phonons]`` extra, and ``[mace]`` for the 
 Interatomic potentials
 ----------------------
 
-Any ASE calculator works. Tailwater provides shortcuts for the machine-learned MACE potentials:
+Any ASE calculator works. Tailwater provides shortcuts for the machine-learned MACE potentials.
+
+.. _mace-mh1-licence:
+
+.. warning::
+
+   **MACE-MH-1 is for non-commercial academic research only.** It is not part of Tailwater and is not covered by
+   Tailwater's licence. It is downloaded from its authors the first time you use it, and it is released under the
+   `Academic Software License (ASL) <https://github.com/gabor1/ASL>`_. The ASL allows non-commercial research at
+   educational, non-profit, charitable or governmental institutions. It does not allow use by or for a company,
+   paid services, or work that improves a commercial product. By using MACE-MH-1 you accept its terms, and you are
+   responsible for checking that your use qualifies.
+
+   ``mlip.mh1_calculator()`` uses MACE-MH-1, and so do ``Material.relax()`` and ``Material.phonons()`` **unless you
+   choose another potential**. For any other use, use a potential whose licence allows it, as shown below, or ask the
+   MACE authors for a commercial licence.
+
 
 .. code-block:: python
 
    from tailwater import mlip
 
-   calc = mlip.mh1_calculator(head="matpes_r2scan")        # MACE-MH-1, r2SCAN level
-   calc = mlip.mh1_calculator(head="omat_pbe")             # MACE-MH-1, PBE level
    calc = mlip.mace_calculator("my_model.model")           # your own MACE model
    calc = mlip.calculator_from_file("my_calc.py")          # a file that defines get_calculator(device)
 
+   # non-commercial academic research only (see the warning above)
+   calc = mlip.mh1_calculator(head="matpes_r2scan")        # MACE-MH-1, r2SCAN level
+   calc = mlip.mh1_calculator(head="omat_pbe")             # MACE-MH-1, PBE level
+
+With the ``Material`` class, name your potential explicitly:
+
+.. code-block:: python
+
+   relaxed = mat.relax(model="mace_file", file="my_model.model", head=None)
+   relaxed = mat.relax(model="python", file="my_calc.py")
+   ph = relaxed.phonons(model="python", file="my_calc.py")
+
 The r2SCAN head avoids the softening of phonon frequencies typical of PBE (about 7 %), which matters for dielectric
-constants. The PBE head matches most published DFT phonons.
+constants. The PBE head matches most published DFT phonons. Both heads belong to MACE-MH-1.
 
 .. admonition:: Please cite
    :class: tw-cite
